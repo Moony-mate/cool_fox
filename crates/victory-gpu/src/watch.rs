@@ -1085,6 +1085,24 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     spent.end();
 }
 
+/// Deduplicates contained intervals and merges strictly overlapping page
+/// intervals `(first, last)` without spanning non-overlapping gaps that may
+/// cross unmapped/unwatched allocation boundaries.
+fn coalesce_page_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        if first >= last {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((_, prev_last)) if first < *prev_last => *prev_last = (*prev_last).max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    merged
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
@@ -1099,8 +1117,9 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
-    // Those not held by an asking ahead, each once.
-    let mut alone_ranges: Vec<(usize, usize)> = Vec::new();
+    // Those not held by an asking ahead, deduplicated and merged across
+    // overlapping ranges in O(N log N) without crossing allocation holes.
+    let mut raw_alone: Vec<(usize, usize)> = Vec::new();
     let mut held_ahead = Ahead::new();
     held_ahead.set(std::mem::take(&mut ahead));
     for &(start, end) in ranges {
@@ -1108,10 +1127,11 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
-            alone_ranges.push((first, last));
+        if !held_ahead.holds(first, last) {
+            raw_alone.push((first, last));
         }
     }
+    let alone_ranges = coalesce_page_ranges(raw_alone);
     let mut ahead = held_ahead.take();
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
@@ -6122,5 +6142,13 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn coalesce_page_ranges_dedups_contained_and_merges_overlapping() {
+        assert_eq!(
+            coalesce_page_ranges(vec![(10, 12), (10, 15), (11, 14), (14, 18), (18, 22), (30, 29)]),
+            vec![(10, 18), (18, 22)]
+        );
     }
 }

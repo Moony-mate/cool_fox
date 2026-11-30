@@ -706,7 +706,9 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None if limited_ram => (processors * 3 / 4).clamp(2, 8),
+        // Leave physical-core headroom for simulation, audio, and `CPU preparing`
+        // on 8c/16t and 16 GB hosts during cold DXC/PSO bursts.
+        None if limited_ram || processors <= 16 => (processors / 2).clamp(2, 4),
         None => (processors * 2 / 3).clamp(2, 16),
     }
 }
@@ -746,10 +748,10 @@ fn spawn_worker(i: usize) -> bool {
                 .name(format!("victory-pipelines-{i}"))
                 .stack_size(victory_shader::emit::PIPELINE_STACK)
                 .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    // Below the title's own threads (loading, recording), at
+                    // BELOW_NORMAL by default so heavy CPU prep/streaming does not
+                    // starve DXC/PSO builds (`VICTORY_PIPELINE_LOWEST=1`: use LOWEST).
+                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_some_and(|v| v == "1");
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
@@ -1114,13 +1116,14 @@ mod tests {
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
+        assert_eq!(worker_count(None, 16), 4);
         assert_eq!(worker_count(None, 24), 16);
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
+        assert_eq!(worker_count_for(None, 8, true), 4);
+        assert_eq!(worker_count_for(None, 16, true), 4);
+        assert_eq!(worker_count_for(None, 24, true), 4);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
     }
 

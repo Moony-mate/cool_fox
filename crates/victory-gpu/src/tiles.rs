@@ -529,55 +529,54 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        let mut mapped: Vec<MappingRegion<ID3D12Heap>> = Vec::with_capacity(wanted.len());
         for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+            let Some((heap, heap_index, runs)) = take(device, tiles) else {
                 continue;
             };
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
-                X: 0,
-                Y: 0,
-                Z: 0,
-                Subresource: subresource,
-            };
-            let size = D3D12_TILE_REGION_SIZE {
-                NumTiles: tiles,
-                ..Default::default()
-            };
-            // One region, the subresource's tiles in order, on as many
-            // ranges of the heap as the runs taken.
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-            let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+            mapped.push(MappingRegion {
+                heap,
+                heap_index,
+                subresource,
+                tiles,
+                level,
+                runs,
+            });
+        }
+        for batch in batch_mappings_by_heap(mapped) {
+            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; batch.starts.len()];
             let began = std::time::Instant::now();
-            // SAFETY: a live reserved texture and a live heap of ours; one
-            // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
+            // SAFETY: a live reserved texture and a live heap of ours; each
+            // region maps `sizes[i].NumTiles` tiles sequentially onto the
+            // matching slice of `starts`/`counts` whose totals equal the
+            // combined region tile count, and every slice lives through the call.
             unsafe {
                 queue.UpdateTileMappings(
                     texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    &heap,
-                    runs.len() as u32,
+                    batch.coords.len() as u32,
+                    Some(batch.coords.as_ptr()),
+                    Some(batch.sizes.as_ptr()),
+                    &batch.heap,
+                    batch.starts.len() as u32,
                     Some(flags.as_ptr()),
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
+                    Some(batch.starts.as_ptr()),
+                    Some(batch.counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
+            for level in batch.levels {
+                match level {
+                    Some(level) => given.levels[level] = true,
+                    None => given.packed = true,
+                }
             }
-            for &(start, count) in &runs {
-                given.runs.push((index, start, count));
+            for &(start, count) in &batch.runs {
+                given.runs.push((batch.heap_index, start, count));
             }
-            STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
-            STATS[5].fetch_add(1, Ordering::Relaxed);
+            STATS[2].fetch_add(u64::from(batch.total_tiles) * TILE, Ordering::Relaxed);
+            STATS[5].fetch_add(batch.coords.len() as u64, Ordering::Relaxed);
         }
         let with_tiles = |level: u32| {
             if level < first_packed {
@@ -625,6 +624,70 @@ impl Tiled {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
     }
+}
+
+struct MappingRegion<H> {
+    heap: H,
+    heap_index: usize,
+    subresource: u32,
+    tiles: u32,
+    level: Option<usize>,
+    runs: Vec<(u32, u32)>,
+}
+
+struct HeapMappingBatch<H> {
+    heap: H,
+    heap_index: usize,
+    coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+    sizes: Vec<D3D12_TILE_REGION_SIZE>,
+    starts: Vec<u32>,
+    counts: Vec<u32>,
+    levels: Vec<Option<usize>>,
+    runs: Vec<(u32, u32)>,
+    total_tiles: u32,
+}
+
+/// Groups per-subresource tile allocations sharing the same heap into a single
+/// `UpdateTileMappings` call while keeping per-region range slices aligned.
+fn batch_mappings_by_heap<H>(items: Vec<MappingRegion<H>>) -> Vec<HeapMappingBatch<H>> {
+    let mut batches: Vec<HeapMappingBatch<H>> = Vec::new();
+    for item in items {
+        let batch = match batches.iter_mut().find(|b| b.heap_index == item.heap_index) {
+            Some(batch) => batch,
+            None => {
+                batches.push(HeapMappingBatch {
+                    heap: item.heap,
+                    heap_index: item.heap_index,
+                    coords: Vec::new(),
+                    sizes: Vec::new(),
+                    starts: Vec::new(),
+                    counts: Vec::new(),
+                    levels: Vec::new(),
+                    runs: Vec::new(),
+                    total_tiles: 0,
+                });
+                batches.last_mut().expect("pushed batch")
+            }
+        };
+        batch.coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+            X: 0,
+            Y: 0,
+            Z: 0,
+            Subresource: item.subresource,
+        });
+        batch.sizes.push(D3D12_TILE_REGION_SIZE {
+            NumTiles: item.tiles,
+            ..Default::default()
+        });
+        batch.levels.push(item.level);
+        for (start, count) in item.runs {
+            batch.starts.push(start);
+            batch.counts.push(count);
+            batch.runs.push((start, count));
+        }
+        batch.total_tiles += item.tiles;
+    }
+    batches
 }
 
 impl Drop for Tiled {
@@ -1583,5 +1646,45 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    #[test]
+    fn batch_mappings_by_heap_combines_same_heap_and_splits_distinct_heaps() {
+        let batches = batch_mappings_by_heap(vec![
+            MappingRegion {
+                heap: 10u32,
+                heap_index: 1,
+                subresource: 0,
+                tiles: 4,
+                level: Some(0),
+                runs: vec![(0, 3), (8, 1)],
+            },
+            MappingRegion {
+                heap: 20u32,
+                heap_index: 2,
+                subresource: 1,
+                tiles: 2,
+                level: Some(1),
+                runs: vec![(5, 2)],
+            },
+            MappingRegion {
+                heap: 10u32,
+                heap_index: 1,
+                subresource: 2,
+                tiles: 1,
+                level: None,
+                runs: vec![(12, 1)],
+            },
+        ]);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].heap_index, 1);
+        assert_eq!(batches[0].coords.iter().map(|c| c.Subresource).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(batches[0].sizes.iter().map(|s| s.NumTiles).collect::<Vec<_>>(), vec![4, 1]);
+        assert_eq!(batches[0].starts, vec![0, 8, 12]);
+        assert_eq!(batches[0].counts, vec![3, 1, 1]);
+        assert_eq!(batches[0].total_tiles, 5);
+        assert_eq!(batches[1].heap_index, 2);
+        assert_eq!(batches[1].coords.iter().map(|c| c.Subresource).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(batches[1].total_tiles, 2);
     }
 }

@@ -2784,9 +2784,11 @@ impl State {
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
+        static FRAME_NS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            FRAME_NS.store(0, Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -2870,20 +2872,22 @@ impl State {
             user_data: 0,
             slot: 0,
         };
-        // Also within a time per pass: the pass runs on a thread that
-        // records the frame, and making and staging 192 MB of textures took
-        // 1.6-2.2 s of each of the world's first twenty frames (run 20).
-        // The rest waits for the next frames, as it does past the bytes.
+        // Also within a time per frame: regular non-bake texture streaming
+        // runs on the recording thread, so cap it tightly to avoid multi-hundred-ms
+        // spikes while bakes still retain their own configured PASS_BUDGET.
+        const DEFAULT_TEXTURE_STAGE_MS: u64 = 32;
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        let stage_ms = *SPAN_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_STAGE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_TEXTURE_STAGE_MS)
+        });
+        // A backlog (`>= 1024` due slots) doubles non-bake bytes and time up to
+        // a bounded catch-up ceiling (`VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget).
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = non_bake_texture_budget(per_frame, stage_ms, catchup, on_time);
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -2893,6 +2897,7 @@ impl State {
             }
             None => (span, per_frame),
         };
+        let bake_pass = required || asked.is_some() || baking;
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
         let bytes_at_most = if required || asked.is_some() {
@@ -2907,13 +2912,21 @@ impl State {
             )
         };
 
+        let frame_spent_ns = if bake_pass { 0 } else { FRAME_NS.load(Ordering::Relaxed) };
+        let span_ns = u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
         let began = std::time::Instant::now();
         if sync.is_none() {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            let elapsed = began.elapsed();
+            let over_time = if bake_pass {
+                elapsed > span
+            } else {
+                frame_spent_ns.saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)) > span_ns
+            };
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || over_time {
                 served = false;
                 break;
             }
@@ -3356,6 +3369,9 @@ impl State {
                 Some((at, len)) => schedule_recheck(at, len),
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        if !bake_pass {
+            FRAME_NS.fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
         }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
@@ -5377,11 +5393,24 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+fn non_bake_texture_budget(
+    per_frame: u64,
+    base_ms: u64,
+    catchup: bool,
+    on_time: usize,
+) -> (u64, std::time::Duration) {
+    if catchup && on_time >= 1024 {
+        (per_frame.saturating_mul(2), std::time::Duration::from_millis(base_ms.saturating_mul(2)))
+    } else {
+        (per_frame, std::time::Duration::from_millis(base_ms))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         RECHECK_REUPLOAD_COOLDOWN_FRAMES, first_texture_recheck, is_throttled_recheck,
-        next_texture_recheck, staging_budget_per_frame,
+        next_texture_recheck, non_bake_texture_budget, staging_budget_per_frame,
     };
 
     #[test]
@@ -5413,6 +5442,23 @@ mod tests {
         assert_eq!(next_texture_recheck(0, false, true), Some((1, 400)));
         assert_eq!(next_texture_recheck(1, false, true), None);
         assert_eq!(next_texture_recheck(1, true, true), Some((1, 400)));
+    }
+
+    #[test]
+    fn non_bake_texture_budget_bounds_catchup_duration() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(
+            non_bake_texture_budget(128 * MIB, 32, false, 20_000),
+            (128 * MIB, std::time::Duration::from_millis(32))
+        );
+        assert_eq!(
+            non_bake_texture_budget(128 * MIB, 32, true, 512),
+            (128 * MIB, std::time::Duration::from_millis(32))
+        );
+        assert_eq!(
+            non_bake_texture_budget(128 * MIB, 32, true, 20_000),
+            (256 * MIB, std::time::Duration::from_millis(64))
+        );
     }
 
     #[test]

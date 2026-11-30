@@ -1348,7 +1348,8 @@ impl Staging {
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            if !exact && unwritten {
                 return 0;
             }
             last.asked = now;
@@ -1356,6 +1357,11 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                let hash = digest(read);
+                if unwritten && last.hash == Some(hash) {
+                    return;
+                }
+                last.hash = Some(hash);
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1411,14 +1417,17 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() && !exact {
+        let _mapped = if no_wait() {
             // Not waited for: while the runtime remaps title memory the
-            // texture is read through the kernel instead, whole or not at
-            // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
-            };
-            mapped
+            // texture is read through the kernel instead, whole or (when
+            // non-exact) partial. Even `exact` bake uploads avoid blocking if
+            // every page of this texture is already readable whole.
+            match crate::watch::title_memory_reading_now() {
+                Some(mapped) => mapped,
+                None if !exact => return self.refresh_unlocked(last, size),
+                None if self.refresh_whole_unlocked(last, size) => return size,
+                None => waited(2, crate::watch::title_memory_reading),
+            }
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
@@ -1499,7 +1508,9 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    /// Attempts a whole-texture kernel read while the runtime remaps title
+    /// memory; returns `false` if any page is temporarily unmapped.
+    fn refresh_whole_unlocked(&self, last: &mut Last, size: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
@@ -1514,6 +1525,13 @@ impl Staging {
         });
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
+        }
+        read
+    }
+
+    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.refresh_whole_unlocked(last, size) {
             size
         } else if last.hash.is_none() && (fill_unlocked() || self.on_demand) {
             // Unmapped mip levels are expected in a sparse texture. Its

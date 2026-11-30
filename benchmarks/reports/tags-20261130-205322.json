@@ -1,0 +1,86 @@
+[
+  {
+    "timestamp_utc": "2026-11-30T20:52:23.525140Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 104.739093
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:29.204326Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 110.418279
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:31.226203Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 112.440156
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:36.208594Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 117.422547
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:40.933357Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 122.14731
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:43.914629Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 125.128582
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:45.948115Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 127.162068
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:51.028867Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 132.24282
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:52:53.251731Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 134.465684
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:53:01.155645Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 142.369598
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:53:02.225427Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 143.43938
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:53:06.464948Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 147.678901
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:53:10.318392Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 151.532345
+  },
+  {
+    "timestamp_utc": "2026-11-30T20:53:12.712834Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 153.926787
+  }
+]
