@@ -380,19 +380,34 @@ pub(crate) fn removal_note() -> String {
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
 pub(crate) fn trim() {
     static ON: OnceLock<bool> = OnceLock::new();
+    static TRIMMING: AtomicBool = AtomicBool::new(false);
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0
-        || TRIMMED.load(Ordering::Relaxed)
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
+    if at == 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let limited = crate::residency::limited_host_ram();
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_pressure();
+    let trimmed_at = TRIMMED_AT.load(Ordering::Relaxed);
+    let retrim_due = limited
+        && (pressured || critical)
+        && trimmed_at != 0
+        && now >= trimmed_at.saturating_add(if critical { 5_000 } else { 10_000 });
+    if TRIMMED.load(Ordering::Relaxed) && !retrim_due {
+        return;
+    }
+    let quiet_ms = if limited && critical {
+        0
+    } else {
+        crate::host::ram_idle_ms(crate::host::available_physical_ram())
+    };
+    if (!retrim_due && now < LOADED_AT.load(Ordering::Relaxed) + quiet_ms)
+        || TRIMMING.swap(true, Ordering::AcqRel)
     {
         return;
     }
-    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
-        || TRIMMED.swap(true, Ordering::Relaxed)
-    {
-        return;
-    }
+    TRIMMED.store(true, Ordering::Relaxed);
     let work = move || {
         // SAFETY: the view lives as long as the library, which is never
         // dropped. Unlocking pages that are not locked fails, as expected,
@@ -402,9 +417,11 @@ pub(crate) fn trim() {
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
+        TRIMMING.store(false, Ordering::Release);
     };
     if std::thread::Builder::new().name("victory-library-trim".into()).spawn(work).is_err() {
         TRIMMED.store(false, Ordering::Relaxed);
+        TRIMMING.store(false, Ordering::Release);
     }
 }
 

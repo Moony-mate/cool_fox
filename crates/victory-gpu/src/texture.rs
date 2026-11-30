@@ -450,16 +450,26 @@ thread_local! {
 }
 
 /// The most bytes a thread's read buffer keeps between reads
-/// (`VICTORY_READ_KEEP_MB`; unset, all it ever grew to). A buffer grows to
-/// the largest texture its thread read and stays that size for the run; one
-/// over this is let go after the read, and the next read makes it anew.
+/// (`VICTORY_READ_KEEP_MB`; unset, `4 MiB` on `<= 32 GiB` hosts or unlimited on
+/// larger hosts). A buffer larger than this limit (or `1 MiB` under host
+/// pressure / `256 KiB` under critical pressure) is dropped right after the
+/// read rather than staying resident per worker thread.
+fn read_keep_for(asked: Option<usize>, limited_ram: bool) -> Option<usize> {
+    match asked {
+        Some(bytes) => Some(bytes),
+        None if limited_ram => Some(4 << 20),
+        None => None,
+    }
+}
+
 fn read_keep() -> Option<usize> {
     static MOST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_READ_KEEP_MB")
+        let asked = std::env::var("VICTORY_READ_KEEP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|mb| mb.saturating_mul(1 << 20))
+            .map(|mb| mb.saturating_mul(1 << 20));
+        read_keep_for(asked, crate::residency::limited_host_ram())
     })
 }
 
@@ -470,7 +480,7 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 }
 
 /// [`with_read`], the buffer let go after `f` if it holds more than `keep`
-/// bytes.
+/// bytes or exceeds the active host-pressure cap.
 fn with_read_keeping<R>(size: usize, keep: Option<usize>, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -478,7 +488,9 @@ fn with_read_keeping<R>(size: usize, keep: Option<usize>, f: impl FnOnce(&mut [u
             read.resize(size, 0);
         }
         let out = f(&mut read[..size]);
-        if keep.is_some_and(|most| read.capacity() > most) {
+        let drop_for_pressure = (crate::residency::critical_pressure() && read.capacity() > (256 << 10))
+            || (crate::residency::pressured() && read.capacity() > (1 << 20));
+        if drop_for_pressure || keep.is_some_and(|most| read.capacity() > most) {
             *read = Vec::new();
         }
         out
@@ -2139,6 +2151,15 @@ mod title_memory_tests {
         with_read_keeping(1000, Some(MOST), |bytes| assert_eq!(bytes.len(), 1000));
         let kept = READ.with(|read| read.borrow().capacity());
         assert!((1000..=MOST).contains(&kept), "{kept}");
+    }
+
+    #[test]
+    fn read_keep_caps_limited_ram_hosts_at_four_mib() {
+        use super::read_keep_for;
+        assert_eq!(read_keep_for(None, true), Some(4 << 20));
+        assert_eq!(read_keep_for(None, false), None);
+        assert_eq!(read_keep_for(Some(16 << 20), true), Some(16 << 20));
+        assert_eq!(read_keep_for(Some(0), true), Some(0));
     }
 
     /// Title memory whose tail is reserved and not committed reads through

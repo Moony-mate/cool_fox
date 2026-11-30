@@ -1,0 +1,32 @@
+[
+  {
+    "timestamp_utc": "2026-11-30T21:41:23.107051Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 111.973379
+  },
+  {
+    "timestamp_utc": "2026-11-30T21:41:33.876222Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 122.74255
+  },
+  {
+    "timestamp_utc": "2026-11-30T21:41:39.600277Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 128.466605
+  },
+  {
+    "timestamp_utc": "2026-11-30T21:41:50.777987Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 139.644315
+  },
+  {
+    "timestamp_utc": "2026-11-30T21:42:01.408130Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 150.274458
+  }
+]

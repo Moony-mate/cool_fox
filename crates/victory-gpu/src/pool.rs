@@ -63,27 +63,49 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let critical = crate::residency::critical_pressure() || crate::residency::critical_commit();
+    let keep = crate::host::keep_freed();
+    let limit = texture_spares_for(memory, keep, pressure, critical);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        let freed = pool.reclaim(tick, limit, true);
+        drop(pool);
+        drop(freed);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else if crate::residency::limited_host_ram() {
-            limit.min(SPARE)
-        } else {
-            limit
-        };
+        let staging_limit = staging_spares_for(limit, crate::residency::limited_host_ram(), pressure, critical);
         let freed = pool.reclaim(tick, staging_limit, true);
         drop(pool);
         drop(freed);
+    }
+}
+
+fn texture_spares_for(memory: Option<[u64; 4]>, keep: bool, pressure: bool, critical: bool) -> usize {
+    if critical {
+        return 0;
+    }
+    if pressure {
+        return 1;
+    }
+    if let Some([budget, used, ..]) = memory
+        && budget <= (10 << 30)
+        && used > (2600 << 20)
+    {
+        return 1;
+    }
+    spares(memory, keep)
+}
+
+fn staging_spares_for(limit: usize, limited_ram: bool, pressure: bool, critical: bool) -> usize {
+    if critical || pressure {
+        0
+    } else if limited_ram {
+        limit.min(1)
+    } else {
+        limit
     }
 }
 
@@ -901,6 +923,12 @@ mod tests {
         // A small card keeps a tenth of its budget empty, not 4 GiB.
         assert_eq!(spares(Some([5 * GB + GB / 2, GB, 0, 0]), true), 8);
         assert_eq!(spares(Some([GB, 0, 0, 0]), true), SPARE);
+
+        assert_eq!(texture_spares_for(Some([8 * GB, 2700 << 20, 0, 0]), true, false, false), 1);
+        assert_eq!(texture_spares_for(Some([8 * GB, 2700 << 20, 0, 0]), true, true, true), 0);
+        assert_eq!(staging_spares_for(8, true, false, false), 1);
+        assert_eq!(staging_spares_for(8, true, true, false), 0);
+        assert_eq!(staging_spares_for(8, false, true, true), 0);
     }
 
     #[test]

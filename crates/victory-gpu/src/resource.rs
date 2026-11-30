@@ -1909,20 +1909,67 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
-        return true;
-    }
+    let reserve = crate::shadow::card_room_kept() + targets_room_kept();
+    let texture_room = crate::pool::texture_room();
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
-        }
+        Some([budget, used, ..]) => room_for(
+            budget,
+            used,
+            filled,
+            floor,
+            texture_room,
+            reserve,
+            room_percent(),
+            crate::residency::limited_host_ram(),
+            crate::residency::pressured(),
+            crate::residency::critical_pressure(),
+        ),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn room_for(
+    budget: u64,
+    used: u64,
+    filled: u64,
+    floor: u64,
+    texture_room: u64,
+    reserve: u64,
+    room_pct: u64,
+    limited_ram: bool,
+    pressured: bool,
+    critical: bool,
+) -> bool {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let effective_floor = if critical || pressured {
+        floor.min(1024 * MIB)
+    } else if limited_ram {
+        floor.min(1536 * MIB)
+    } else {
+        floor
+    };
+    if filled < effective_floor {
+        return true;
+    }
+    if budget <= 10 * GIB {
+        if critical && used > 2600 * MIB {
+            return false;
+        }
+        if pressured && used > 3000 * MIB {
+            return false;
+        }
+        if limited_ram && used > 3400 * MIB {
+            return false;
+        }
+    }
+    used.saturating_sub(texture_room) + reserve < budget / 100 * room_pct
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2268,10 +2315,18 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let local_used = used;
+            let effective = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            crate::host::vram_keep_for(
+                budget,
+                effective,
+                local_used,
+                crate::residency::limited_host_ram(),
+                crate::residency::pressured(),
+                crate::residency::critical_pressure(),
+            )
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2314,10 +2369,12 @@ pub(crate) fn let_go_idle() {
         if bytes >= most {
             break;
         }
-        // Bound non-urgent periodic sweeps so large idle batches yield cleanly
-        // via the `FROM` cursor instead of stalling frame submission.
-        if part == PART && looked > 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
-            FROM.store(at, Relaxed);
+        // Bound sweeps (including `by_age` bursts) so large idle batches yield
+        // cleanly instead of stalling frame submission.
+        if !whole && looked > 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
+            if part == PART {
+                FROM.store(at, Relaxed);
+            }
             break;
         }
         looked += 1;
@@ -5470,6 +5527,16 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn eight_gb_room_tightens_under_limited_ram_and_pressure() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert!(room_for(7250 * MIB, 3300 * MIB, 2000 * MIB, 2 * GIB, 0, 0, 90, true, false, false));
+        assert!(!room_for(7250 * MIB, 3401 * MIB, 2000 * MIB, 2 * GIB, 0, 0, 90, true, false, false));
+        assert!(!room_for(7250 * MIB, 3001 * MIB, 1500 * MIB, 2 * GIB, 0, 0, 90, true, true, false));
+        assert!(!room_for(7250 * MIB, 2601 * MIB, 1200 * MIB, 2 * GIB, 0, 0, 90, true, true, true));
     }
 
     /// Read every host mip through the GPU, excluding row padding.

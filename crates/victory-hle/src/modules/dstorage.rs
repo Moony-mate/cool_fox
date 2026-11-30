@@ -237,16 +237,20 @@ extern "system" fn set_debug_flags(_: Factory, _flags: u32) -> HRESULT {
     S_OK
 }
 
+fn default_staging_floor_mb(asked: Option<u64>, limited_ram: bool) -> u64 {
+    asked.unwrap_or(if limited_ram { 64 } else { 256 })
+}
+
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
-/// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
-/// starve the remaining cores.
+/// enough staging headroom (`256 MiB`, or `64 MiB` on `<= 32 GiB` hosts) so
+/// multi-MB RPF chunks don't starve cores or inflate transient decompression RAM.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB")
+        let asked = std::env::var("VICTORY_DSTORAGE_STAGING_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        default_staging_floor_mb(asked, victory_gpu::limited_host_ram())
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -628,8 +632,17 @@ unsafe impl Send for Job {}
 /// How many workers: `VICTORY_DSTORAGE_WORKERS=n` (1 to 64), or one per
 /// logical processor. Fewer leaves more of the processors to the frame
 /// threads during streaming bursts, but loading can take longer.
+#[cfg(test)]
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     asked.map_or(processors, |n| n.clamp(1, 64))
+}
+
+fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 64),
+        None if limited_ram => (processors / 2).clamp(2, 8),
+        None => processors,
+    }
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -661,9 +674,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = worker_count(
+        let workers = worker_count_for(
             std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(4, |n| n.get()),
+            victory_gpu::limited_host_ram(),
         );
         // `VICTORY_DSTORAGE_PRIORITY=below`: workers below normal, behind the
         // frame threads (the title's own streaming thread already is).
@@ -896,7 +910,12 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let staging_limit = staging_limit_for(
+            self.staging,
+            victory_gpu::host_memory_pressured(),
+            victory_gpu::host_memory_critical(),
+        );
+        if self.staged > 0 && self.staged + staging > staging_limit {
             self.starved = true;
             self.refused += 1;
             return None;
@@ -1009,6 +1028,16 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
         }
+    }
+}
+
+fn staging_limit_for(base: u64, pressured: bool, critical: bool) -> u64 {
+    if critical {
+        base.min(16 << 20)
+    } else if pressured {
+        base.min(32 << 20)
+    } else {
+        base
     }
 }
 
@@ -2376,6 +2405,16 @@ mod tests {
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(8), 24), 8);
         assert_eq!(worker_count(Some(100), 24), 64);
+
+        assert_eq!(worker_count_for(None, 16, true), 8);
+        assert_eq!(worker_count_for(None, 16, false), 16);
+        assert_eq!(worker_count_for(Some(12), 16, true), 12);
+        assert_eq!(default_staging_floor_mb(None, true), 64);
+        assert_eq!(default_staging_floor_mb(None, false), 256);
+        assert_eq!(default_staging_floor_mb(Some(128), true), 128);
+        assert_eq!(staging_limit_for(64 << 20, false, false), 64 << 20);
+        assert_eq!(staging_limit_for(64 << 20, true, false), 32 << 20);
+        assert_eq!(staging_limit_for(64 << 20, true, true), 16 << 20);
     }
 
     #[test]

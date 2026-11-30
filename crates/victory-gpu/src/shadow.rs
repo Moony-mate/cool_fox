@@ -1450,25 +1450,85 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
+fn snapshot_pool_limits(limited_ram: bool, pressured: bool, critical: bool) -> (usize, usize) {
+    if critical {
+        (0, 0)
+    } else if pressured {
+        (16 << 20, 4 << 20)
+    } else if limited_ram {
+        (128 << 20, 4 << 20)
+    } else {
+        (512 << 20, usize::MAX)
+    }
+}
+
+fn trim_snapshot_pool_locked(
+    pool: &mut Vec<Vec<u8>>,
+    max_total: usize,
+    max_single: usize,
+    max_count: usize,
+) -> Vec<Vec<u8>> {
+    if max_total == 0 || max_single == 0 || max_count == 0 {
+        return std::mem::take(pool);
+    }
+    let mut gone = Vec::new();
+    let mut i = 0;
+    while i < pool.len() {
+        if pool[i].capacity() > max_single {
+            gone.push(pool.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
+    for v in pool.iter().take(max_count) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > max_total {
             break;
         }
         kept += 1;
     }
+    gone.extend(pool.split_off(kept));
+    gone
+}
+
+/// Drops retained idle snapshot buffers according to host RAM pressure.
+pub(crate) fn trim_snapshots(pressured: bool, critical: bool) {
+    let (max_total, max_single) = snapshot_pool_limits(crate::residency::limited_host_ram(), pressured, critical);
+    let max_count = snapshots_kept();
+    let gone = {
+        let Ok(mut pool) = (if critical {
+            Ok(POOL.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            POOL.try_lock().map_err(|_| ())
+        }) else {
+            return;
+        };
+        trim_snapshot_pool_locked(&mut pool, max_total, max_single, max_count)
+    };
+    drop(gone);
+}
+
+/// Returns a snapshot buffer to the pool: bounded by [`snapshots_kept`], total
+/// pool budget, and per-buffer capacity limits on `<= 32 GiB` or pressured hosts.
+fn give_back(v: Vec<u8>) {
+    let (max_total, max_single) = snapshot_pool_limits(
+        crate::residency::limited_host_ram(),
+        crate::residency::pressured(),
+        crate::residency::critical_pressure(),
+    );
+    if max_total == 0 || v.capacity() > max_single {
+        drop(v);
+        return;
+    }
+    let max_count = snapshots_kept();
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        trim_snapshot_pool_locked(&mut pool, max_total, max_single, max_count)
+    };
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
     drop(gone);
 }
 
@@ -6026,5 +6086,32 @@ mod write_combined_tests {
             !is_write_combined(other as u64, 0x1000),
             "the allocation released"
         );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_pool_tests {
+    use super::{snapshot_pool_limits, trim_snapshot_pool_locked};
+
+    #[test]
+    fn snapshot_pool_limits_and_trim_drop_oversized_and_critical_buffers() {
+        assert_eq!(snapshot_pool_limits(true, false, false), (128 << 20, 4 << 20));
+        assert_eq!(snapshot_pool_limits(true, true, false), (16 << 20, 4 << 20));
+        assert_eq!(snapshot_pool_limits(true, true, true), (0, 0));
+        assert_eq!(snapshot_pool_limits(false, false, false), (512 << 20, usize::MAX));
+
+        let mut pool = vec![
+            Vec::<u8>::with_capacity(8 << 20),
+            Vec::<u8>::with_capacity(3 << 20),
+            Vec::<u8>::with_capacity(2 << 20),
+        ];
+        let gone = trim_snapshot_pool_locked(&mut pool, 4 << 20, 4 << 20, 10);
+        assert_eq!(gone.len(), 2);
+        assert_eq!(pool.len(), 1);
+        assert!(pool[0].capacity() <= 4 << 20);
+
+        let all_gone = trim_snapshot_pool_locked(&mut pool, 0, 0, 10);
+        assert_eq!(all_gone.len(), 1);
+        assert!(pool.is_empty());
     }
 }

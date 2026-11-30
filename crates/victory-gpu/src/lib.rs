@@ -134,6 +134,30 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 #[cfg(windows)]
+pub fn limited_host_ram() -> bool {
+    residency::limited_host_ram()
+}
+#[cfg(not(windows))]
+pub fn limited_host_ram() -> bool {
+    false
+}
+#[cfg(windows)]
+pub fn host_memory_pressured() -> bool {
+    residency::pressured()
+}
+#[cfg(not(windows))]
+pub fn host_memory_pressured() -> bool {
+    false
+}
+#[cfg(windows)]
+pub fn host_memory_critical() -> bool {
+    residency::critical_pressure()
+}
+#[cfg(not(windows))]
+pub fn host_memory_critical() -> bool {
+    false
+}
+#[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{

@@ -1,18 +1,43 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static CRITICAL_PRESSURE: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_BYTES: AtomicU64 = AtomicU64::new(0);
+static FREE_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
+fn process_memory_bytes() -> Option<(u64, u64)> {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` starts with `PROCESS_MEMORY_COUNTERS`
+    // and `cb` identifies the extended struct size to `GetProcessMemoryInfo`.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    } != 0;
+    ok.then_some((counters.WorkingSetSize as u64, counters.PrivateUsage as u64))
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
@@ -84,7 +109,7 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || (!bake && critical_pressure()) {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
@@ -95,11 +120,36 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+#[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+    next_pressure_for(was, false, physical, commit, 0)
+}
+
+fn next_pressure_for(was: bool, limited: bool, physical: u64, commit: u64, working_set: u64) -> bool {
+    if limited {
+        if was {
+            physical < 5500 * MIB || commit < 5500 * MIB || working_set > 8500 * MIB
+        } else {
+            physical < 4500 * MIB || commit <= 4 * GIB || working_set > 9500 * MIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
+    }
+}
+
+fn next_critical_for(was: bool, limited: bool, physical: u64, commit: u64, working_set: u64) -> bool {
+    if limited {
+        if was {
+            physical < 3600 * MIB || commit < 3072 * MIB || working_set > 10_000 * MIB
+        } else {
+            physical < 2800 * MIB || commit < 2048 * MIB || working_set > 11_000 * MIB
+        }
+    } else if was {
+        physical < 2560 * MIB || commit < 2560 * MIB
+    } else {
+        physical < 1536 * MIB || commit < 1536 * MIB
     }
 }
 
@@ -107,9 +157,21 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let (working_set, private_bytes) = process_memory_bytes().unwrap_or((0, 0));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    FREE_PHYS.store(physical, Ordering::Relaxed);
+    AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
+    if working_set > 0 {
+        WORKING_SET.store(working_set, Ordering::Relaxed);
+    }
+    if private_bytes > 0 {
+        PRIVATE_BYTES.store(private_bytes, Ordering::Relaxed);
+    }
+    let limited = limited_host_ram();
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, limited, physical, commit, working_set);
+    let was_critical = critical_pressure();
+    let critical = next_critical_for(was_critical, limited, physical, commit, working_set);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -118,6 +180,8 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                process_ws_mib = working_set >> 20,
+                process_private_mib = private_bytes >> 20,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -125,8 +189,90 @@ pub(crate) fn refresh() {
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
+            tracing::info!(
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+                process_ws_mib = working_set >> 20,
+                process_private_mib = private_bytes >> 20,
+                "host memory pressure cleared"
+            );
         }
+    }
+    if critical != was_critical {
+        CRITICAL_PRESSURE.store(critical, Ordering::Relaxed);
+        if critical {
+            tracing::warn!(
+                pid = std::process::id(),
+                frame = crate::frame::current(),
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+                process_ws_mib = working_set >> 20,
+                process_private_mib = private_bytes >> 20,
+                "critical host memory pressure: aggressively reclaiming idle caches and scratch buffers"
+            );
+        } else {
+            tracing::info!(
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+                process_ws_mib = working_set >> 20,
+                process_private_mib = private_bytes >> 20,
+                "critical host memory pressure cleared"
+            );
+        }
+    }
+}
+
+/// Latest `(working_set, private_usage, free_phys, avail_commit)` in bytes.
+pub(crate) fn process_telemetry() -> Option<(u64, u64, u64, u64)> {
+    let mut ws = WORKING_SET.load(Ordering::Relaxed);
+    let mut private = PRIVATE_BYTES.load(Ordering::Relaxed);
+    if ws == 0
+        && let Some((sampled_ws, sampled_private)) = process_memory_bytes()
+    {
+        ws = sampled_ws;
+        private = sampled_private;
+        WORKING_SET.store(ws, Ordering::Relaxed);
+        PRIVATE_BYTES.store(private, Ordering::Relaxed);
+    }
+    let mut free_phys = FREE_PHYS.load(Ordering::Relaxed);
+    let mut avail_commit = AVAILABLE_COMMIT.load(Ordering::Relaxed);
+    if free_phys == u64::MAX
+        && let Some(status) = memory_status()
+    {
+        free_phys = status.ullAvailPhys;
+        avail_commit = status.ullAvailPageFile;
+        FREE_PHYS.store(free_phys, Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(avail_commit, Ordering::Relaxed);
+    }
+    (ws > 0 && free_phys != u64::MAX).then_some((ws, private, free_phys, avail_commit))
+}
+
+/// Periodically trims cold mapped/standby pages from the process working set
+/// on `<= 32 GiB` hosts when pressured or critical, without blocking callers.
+pub(crate) fn trim_working_set() {
+    if !limited_host_ram() || !pressured() {
+        return;
+    }
+    static TRIMMING: AtomicBool = AtomicBool::new(false);
+    static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let cooldown = if critical_pressure() { 5_000 } else { 15_000 };
+    let last = LAST_TRIM_MS.load(Ordering::Relaxed);
+    if now < last.saturating_add(cooldown) || TRIMMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    LAST_TRIM_MS.store(now, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name("victory-ws-trim".into())
+        .spawn(|| {
+            // SAFETY: empties trimmable standby/mapped pages in our own process working set.
+            unsafe {
+                let _ = K32EmptyWorkingSet(GetCurrentProcess());
+            }
+            TRIMMING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        TRIMMING.store(false, Ordering::Release);
     }
 }
 
@@ -139,11 +285,15 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+pub(crate) fn critical_pressure() -> bool {
+    CRITICAL_PRESSURE.load(Ordering::Relaxed)
+}
+
+/// True when OS commit headroom is critically low (< 1.5 GiB), an allocation
+/// just failed with `E_OUTOFMEMORY`, or process/host RAM entered critical pressure.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB || critical_pressure()
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -185,6 +335,22 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn limited_ram_triggers_early_pressure_and_critical_tiers() {
+        assert!(next_pressure_for(false, true, 4499 * MIB, 12 * GIB, 7000 * MIB));
+        assert!(next_pressure_for(false, true, 6 * GIB, 12 * GIB, 9501 * MIB));
+        assert!(!next_pressure_for(false, true, 4600 * MIB, 12 * GIB, 9000 * MIB));
+        assert!(next_pressure_for(true, true, 5400 * MIB, 12 * GIB, 8000 * MIB));
+        assert!(next_pressure_for(true, true, 6000 * MIB, 12 * GIB, 8600 * MIB));
+        assert!(!next_pressure_for(true, true, 5500 * MIB, 5500 * MIB, 8500 * MIB));
+
+        assert!(next_critical_for(false, true, 2799 * MIB, 12 * GIB, 8000 * MIB));
+        assert!(next_critical_for(false, true, 6000 * MIB, 12 * GIB, 11_001 * MIB));
+        assert!(!next_critical_for(false, true, 3000 * MIB, 12 * GIB, 10_500 * MIB));
+        assert!(next_critical_for(true, true, 3500 * MIB, 12 * GIB, 9000 * MIB));
+        assert!(!next_critical_for(true, true, 3600 * MIB, 3072 * MIB, 10_000 * MIB));
     }
 
     #[test]

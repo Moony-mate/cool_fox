@@ -118,9 +118,10 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept: 768 MiB, or 256 MiB of the card's memory with
-/// [`on_card`]. `VICTORY_SEND_SPARE_MB` sets it instead (`0`: none kept, all
-/// is freed when its submission has run).
+/// At most this much is kept: 768 MiB, 256 MiB of the card's memory with
+/// [`on_card`], or 128 MiB on `<= 32 GiB` hosts (0 under host memory
+/// pressure). `VICTORY_SEND_SPARE_MB` sets it instead (`0`: none kept, all is
+/// freed when its submission has run).
 fn kept() -> u64 {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
@@ -128,10 +129,23 @@ fn kept() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
     });
-    if asked.is_none() && crate::residency::limited_host_ram() {
-        return 256 << 20;
+    kept_limit_for(
+        asked,
+        on_card(),
+        crate::residency::limited_host_ram(),
+        crate::residency::pressured(),
+    )
+}
+
+/// [`kept`] for a limit asked in MiB, [`on_card`], host RAM class, and pressure.
+fn kept_limit_for(asked_mb: Option<u64>, card: bool, limited_ram: bool, pressured: bool) -> u64 {
+    if asked_mb.is_none() && pressured {
+        return 0;
     }
-    kept_for(asked, on_card())
+    if asked_mb.is_none() && limited_ram {
+        return 128 << 20;
+    }
+    kept_for(asked_mb, card)
 }
 
 /// [`kept`] for a limit asked in MiB and [`on_card`].
@@ -194,10 +208,14 @@ pub(super) fn trim_spare() {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    let limit = kept();
+    if limit == 0 || memory.size > limit {
+        return;
+    }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+    while spare.iter().map(|m| m.size).sum::<u64>() > limit {
         spare.remove(0);
     }
 }
@@ -363,14 +381,17 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::kept_for;
+    use super::{kept_for, kept_limit_for};
 
     /// Unset, as before: 768 MiB, 256 MiB in the card's memory. An asked
-    /// limit wins.
+    /// limit wins; limited RAM caps at 128 MiB and pressure drops to 0.
     #[test]
     fn kept_is_as_before_unless_asked() {
         assert_eq!(kept_for(None, false), 768 << 20);
         assert_eq!(kept_for(None, true), 256 << 20);
+        assert_eq!(kept_limit_for(None, false, true, false), 128 << 20);
+        assert_eq!(kept_limit_for(None, false, true, true), 0);
+        assert_eq!(kept_limit_for(Some(64), false, true, true), 64 << 20);
         for card in [false, true] {
             assert_eq!(kept_for(Some(64), card), 64 << 20);
             assert_eq!(kept_for(Some(0), card), 0);

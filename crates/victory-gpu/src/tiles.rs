@@ -209,32 +209,79 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     Some((h.heap.clone(), index, runs))
 }
 
+fn should_keep_empty_heap(memory: Option<[u64; 4]>, pressured: bool) -> bool {
+    if pressured {
+        return false;
+    }
+    match memory {
+        Some([budget, used, ..]) if budget <= (10 << 30) && used > (2600 << 20) => false,
+        _ => true,
+    }
+}
+
+/// Drops completely empty tile heaps back to D3D12 when pressured or when
+/// local VRAM exceeds the 2.6 GiB 8 GB-card target.
+pub(crate) fn trim_empty_heaps() {
+    let keep_one = should_keep_empty_heap(
+        host().and_then(|h| h.video_memory()),
+        crate::residency::pressured(),
+    );
+    if keep_one {
+        return;
+    }
+    let freed: Vec<Heap> = {
+        let Ok(mut pool) = POOL.try_lock() else {
+            return;
+        };
+        let mut freed = Vec::new();
+        for slot in pool.iter_mut() {
+            if slot.as_ref().is_some_and(|h| h.free_tiles() == HEAP_TILES)
+                && let Some(gone) = slot.take()
+            {
+                STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+                STATS[8].fetch_add(1, Ordering::Relaxed);
+                freed.push(gone);
+            }
+        }
+        freed
+    };
+    drop(freed);
+}
+
 /// Gives the runs `runs` of the pool's heap at `index` back; runs that
 /// touch become one. A heap with every tile free goes back to the card,
-/// unless it is the pool's only one. (Called when the texture that held
-/// the tiles is dropped: nothing on the card reads through its mappings
-/// any more, as for any host texture that is dropped.)
+/// unless it is the pool's only one (or all empty heaps go under RAM/VRAM pressure).
 fn give_back(index: usize, runs: &[(u32, u32)]) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(h)) = pool.get_mut(index) else {
-        return;
-    };
-    h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
+    let min_heaps = usize::from(should_keep_empty_heap(
+        host().and_then(|h| h.video_memory()),
+        crate::residency::pressured(),
+    ));
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(h)) = pool.get_mut(index) else {
+            return;
+        };
+        h.free.extend_from_slice(runs);
+        h.free.sort_unstable();
+        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+        for &(from, tiles) in &h.free {
+            match joined.last_mut() {
+                Some(last) if last.0 + last.1 == from => last.1 += tiles,
+                _ => joined.push((from, tiles)),
+            }
         }
-    }
-    h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
-        pool[index] = None;
-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-        STATS[8].fetch_add(1, Ordering::Relaxed);
-    }
+        h.free = joined;
+        let all_free = h.free_tiles() == HEAP_TILES;
+        if all_free && pool.iter().flatten().count() > min_heaps {
+            let gone = pool[index].take();
+            STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            STATS[8].fetch_add(1, Ordering::Relaxed);
+            gone
+        } else {
+            None
+        }
+    };
+    drop(dropped);
 }
 
 /// What is given so far to one texture.
@@ -1686,5 +1733,15 @@ void look() {
         assert_eq!(batches[1].heap_index, 2);
         assert_eq!(batches[1].coords.iter().map(|c| c.Subresource).collect::<Vec<_>>(), vec![1]);
         assert_eq!(batches[1].total_tiles, 2);
+    }
+
+    #[test]
+    fn empty_tile_heaps_release_under_pressure_or_over_2600_mb_on_8gb_gpu() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert!(should_keep_empty_heap(Some([8 * GIB, 2500 * MIB, 0, 0]), false));
+        assert!(!should_keep_empty_heap(Some([8 * GIB, 2601 * MIB, 0, 0]), false));
+        assert!(!should_keep_empty_heap(Some([8 * GIB, 2000 * MIB, 0, 0]), true));
+        assert!(should_keep_empty_heap(Some([16 * GIB, 5000 * MIB, 0, 0]), false));
     }
 }

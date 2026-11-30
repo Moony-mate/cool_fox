@@ -223,6 +223,33 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+/// Extends [`vram_keep`] with an earlier soft ceiling on 8 GB cards (`<= 10 GiB`
+/// budget) when host RAM is limited or pressured so local VRAM and WDDM host
+/// commit mirrors converge toward ~2.6 GiB instead of holding ~4.6–5+ GiB for 10 minutes.
+pub(crate) fn vram_keep_for(
+    budget: u64,
+    used: u64,
+    local_used: u64,
+    limited_ram: bool,
+    pressured: bool,
+    critical: bool,
+) -> (u64, u64) {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if budget > 0 && budget <= 10 * GIB {
+        if critical && local_used > 2400 * MIB {
+            return (1_500, local_used - 2000 * MIB);
+        }
+        if pressured && local_used > 2800 * MIB {
+            return (2_000, local_used - 2400 * MIB);
+        }
+        if (limited_ram || pressured) && local_used > 3000 * MIB {
+            return (5_000, local_used - 2600 * MIB);
+        }
+    }
+    vram_keep(budget, used)
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -452,11 +479,19 @@ pub(crate) fn keep_freed() -> bool {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 /// With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    if crate::residency::critical_pressure() {
+        return 2_000;
+    }
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    let idle = ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram());
+    if crate::residency::pressured() {
+        idle.min(5_000)
+    } else {
+        idle
+    }
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -521,15 +556,21 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_pressure() || crate::residency::critical_commit();
+    if pressured || critical {
         trim_spare_chunks();
         send::trim_spare();
+        crate::pool::trim_staging();
     }
+    crate::shadow::trim_snapshots(pressured, critical);
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::tiles::trim_empty_heaps();
+    crate::residency::trim_working_set();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2386,12 +2427,19 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let most = if crate::residency::critical_pressure() {
+        0
+    } else if crate::residency::pressured() {
+        (32 << 20).min(spare_most())
+    } else {
+        spare_most()
+    };
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                spare.give(chunk, size, spare_most())
+            let back = if scratch_pool() && most > 0 {
+                spare.give(chunk, size, most)
             } else {
                 Some(chunk)
             };
@@ -9953,6 +10001,7 @@ fn reclaim_host_upload_memory() {
     crate::pool::trim_staging();
     send::trim_spare();
     trim_spare_chunks();
+    crate::shadow::trim_snapshots(true, true);
 }
 
 /// The swap chain formats a presented texture can be copied into: its own
@@ -10170,6 +10219,19 @@ impl Meter {
                     kinds[2],
                     mb(kinds[3]),
                 );
+                if let Some((ws, private, free_phys, avail_commit)) = crate::residency::process_telemetry() {
+                    tracing::info!(
+                        process_ws_mib = mb(ws),
+                        process_private_mib = mb(private),
+                        physical_free_mib = mb(free_phys),
+                        available_commit_mib = mb(avail_commit),
+                        "process host memory: {} MiB working set, {} MiB private commit, {} MiB free phys, {} MiB avail commit",
+                        mb(ws),
+                        mb(private),
+                        mb(free_phys),
+                        mb(avail_commit),
+                    );
+                }
             }
             {
                 let [queued, due, away, partly, oldest] =
@@ -12373,6 +12435,33 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn eight_gb_vram_keep_sheds_above_3000_mb_on_limited_or_pressured_hosts() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(
+            super::vram_keep_for(7250 * MIB, 2900 * MIB, 2900 * MIB, true, false, false).0,
+            600_000
+        );
+        assert_eq!(
+            super::vram_keep_for(7250 * MIB, 4593 * MIB, 4593 * MIB, true, false, false),
+            (5_000, 1993 * MIB)
+        );
+        assert_eq!(
+            super::vram_keep_for(7250 * MIB, 3600 * MIB, 3600 * MIB, true, true, false),
+            (2_000, 1200 * MIB)
+        );
+        assert_eq!(
+            super::vram_keep_for(7250 * MIB, 3000 * MIB, 3000 * MIB, true, true, true),
+            (1_500, 1000 * MIB)
+        );
+        // Large 16+ GB cards keep existing thresholds untouched.
+        assert_eq!(
+            super::vram_keep_for(16 * GIB, 5000 * MIB, 5000 * MIB, true, false, false).0,
+            600_000
+        );
     }
 }
 
