@@ -5,6 +5,31 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+const MIP_BIAS_MIN: f32 = -2.0;
+const MIP_BIAS_MAX: f32 = 4.0;
+
+fn parse_mip_bias(raw: Option<&str>) -> f32 {
+    raw.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(MIP_BIAS_MIN, MIP_BIAS_MAX))
+}
+
+/// Global mip LOD bias (`VICTORY_MIP_BIAS`, default `0.0`, clamped to `-2.0..=4.0`).
+pub(crate) fn mip_bias() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| parse_mip_bias(std::env::var("VICTORY_MIP_BIAS").ok().as_deref()))
+}
+
+fn apply_mip_bias_with(base: f32, extra: f32) -> f32 {
+    let clean = if base.is_nan() { 0.0 } else { base };
+    (clean + extra).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// Adds [`mip_bias`] to `base` and clamps to D3D12's host sampler LOD bias range.
+pub(crate) fn apply_mip_bias(base: f32) -> f32 {
+    apply_mip_bias_with(base, mip_bias())
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -59,12 +84,7 @@ impl Fields {
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
+            MipLODBias: apply_mip_bias(self.bias),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -215,7 +235,7 @@ mod tests {
         w[6..9].copy_from_slice(&[1, 4, 5]);
         w[16] = 4;
         let d = console(&w);
-        assert_eq!(d.MipLODBias, 0.0);
+        assert_eq!(d.MipLODBias, mip_bias());
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
             [
@@ -225,5 +245,21 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn victory_mip_bias_parses_and_clamps_within_bounds() {
+        assert_eq!(parse_mip_bias(None), 0.0);
+        assert_eq!(parse_mip_bias(Some("bad")), 0.0);
+        assert_eq!(parse_mip_bias(Some("NaN")), 0.0);
+        assert_eq!(parse_mip_bias(Some("inf")), 0.0);
+        assert_eq!(parse_mip_bias(Some(" 1.5 ")), 1.5);
+        assert_eq!(parse_mip_bias(Some("8.0")), 4.0);
+        assert_eq!(parse_mip_bias(Some("-5.0")), -2.0);
+
+        assert_eq!(apply_mip_bias_with(0.0, 1.5), 1.5);
+        assert_eq!(apply_mip_bias_with(f32::NAN, 1.5), 1.5);
+        assert_eq!(apply_mip_bias_with(15.0, 4.0), D3D12_MIP_LOD_BIAS_MAX);
+        assert_eq!(apply_mip_bias_with(-15.0, -2.0), D3D12_MIP_LOD_BIAS_MIN);
     }
 }

@@ -385,28 +385,57 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
 }
 
-/// The 64 KiB pages of `[start, end)` that the title shows at other
-/// addresses too, in address order, each with those; not the ones it shows
-/// in very many views (`crate::watch::MANY_VIEWS`).
-pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
+/// Visits each 64 KiB page of `[start, end)` mapped at more than one view
+/// (up to [`crate::watch::MANY_VIEWS`]), stopping early when `visit` returns
+/// `true`.
+fn visit_shown_elsewhere(start: usize, end: usize, mut visit: impl FnMut(usize, &[usize]) -> bool) {
     let v = views();
-    let mut out = Vec::new();
     if start >= end || v.pages_twice == 0 {
-        return out;
+        return;
     }
-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    let first = v
+        .views
+        .range(..=start)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > start)
+        .map(|(base, _)| *base);
     for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
         let from = start.max(base) & !(K64 - 1);
         for page in (from..end.min(base + bytes)).step_by(K64) {
             let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
                 continue;
             };
-            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
-                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) && visit(page, shown) {
+                return;
             }
         }
     }
+}
+
+/// The 64 KiB pages of `[start, end)` that the title shows at other
+/// addresses too, in address order, each with those; not the ones it shows
+/// in very many views (`crate::watch::MANY_VIEWS`).
+pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
+    let mut out = Vec::new();
+    visit_shown_elsewhere(start, end, |page, shown| {
+        out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+        false
+    });
     out
+}
+
+/// Whether `[start, end)` contains at least `limit` 64 KiB pages that the
+/// title maps at another address too.
+pub(crate) fn shown_elsewhere_at_least(start: usize, end: usize, limit: usize) -> bool {
+    if limit == 0 {
+        return true;
+    }
+    let mut hits = 0usize;
+    visit_shown_elsewhere(start, end, |_, _| {
+        hits += 1;
+        hits >= limit
+    });
+    hits >= limit
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

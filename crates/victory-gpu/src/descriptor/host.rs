@@ -954,6 +954,8 @@ pub(crate) struct TextureRecheck {
     pub(crate) uploaded: u64,
     /// This descriptor has already had an in-place change without a notice.
     pub(crate) changed_in_place: bool,
+    /// Large or heavily aliased resource using extended recheck backoff.
+    pub(crate) throttled: bool,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -4646,11 +4648,12 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            desc.MipLODBias = crate::sampler::apply_mip_bias(desc.MipLODBias);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -5788,6 +5791,7 @@ mod tests {
             unchanged_looks: 4,
             uploaded: 1,
             changed_in_place: true,
+            ..Default::default()
         };
         queue.recheck(1, write, 401, checked);
         assert!(queue.due(400, 1).is_empty());
@@ -5847,7 +5851,7 @@ mod tests {
         assert_eq!(q.due(4, 3), due);
         for (slot, write) in due {
             match slot {
-                1 => q.recheck(slot, write, 10, TextureRecheck { address: 16, bytes: 8, fingerprint: 1, unchanged_looks: 0, uploaded: 4, changed_in_place: false }),
+                1 => q.recheck(slot, write, 10, TextureRecheck { address: 16, bytes: 8, fingerprint: 1, unchanged_looks: 0, uploaded: 4, changed_in_place: false, throttled: false }),
                 2 => q.partly(slot, write, 8, 4),
                 _ => q.hold(slot, write, 12),
             }

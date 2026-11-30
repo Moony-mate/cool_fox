@@ -2260,7 +2260,7 @@ mod title_memory_tests {
             let title = &resource::texture_layout(&desc).unwrap().planes[0].layout;
             let drop = resource::drop_levels(&desc);
             if slices == 1 && std::env::var("VICTORY_TEXTURE_DROP_MIPS").as_deref() == Ok("1") {
-                assert_eq!(drop, 1);
+                assert_eq!(drop, 0);
             }
             let mut bytes = vec![1u8; title.size as usize];
             let address = bytes.as_ptr() as u64;

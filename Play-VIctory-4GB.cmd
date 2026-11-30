@@ -86,5 +86,7 @@ rem Every session logs to logs\session-<date>-<time>.log (UTC) beside this
 rem launcher (victory.exe keeps the newest 20), so a run can be looked at after
 rem the window is closed. Set VICTORY_LOG_FILE or VICTORY_LOG_DIR to log elsewhere.
 if not defined VICTORY_LOG_FILE if not defined VICTORY_LOG_DIR set "VICTORY_LOG_DIR=%~dp0logs"
+if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=1"
+if not defined VICTORY_MIP_BIAS set "VICTORY_MIP_BIAS=1.5"
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
 exit /b %errorlevel%

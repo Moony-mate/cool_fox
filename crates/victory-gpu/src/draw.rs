@@ -882,13 +882,47 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+/// Extended polling cadence for large (`>= 1 MiB`) or heavily aliased
+/// (`>= 16` 64 KiB blocks mapped elsewhere) textures so speculative
+/// fingerprint checks do not stall heavy frames.
+const RECHECK_FRAMES_THROTTLED: [u64; 2] = [120, 400];
+const RECHECK_LARGE_BYTES: u64 = 1 << 20;
+const RECHECK_ALIASED_BLOCKS: usize = 16;
+/// Minimum frames between speculative `TextureRecheck` in-place re-uploads
+/// for the same slot.
+const RECHECK_REUPLOAD_COOLDOWN_FRAMES: u64 = 60;
 
-fn next_texture_recheck(unchanged_looks: u8, changed_in_place: bool) -> Option<(u8, u64)> {
+fn is_throttled_recheck(address: u64, bytes: u64) -> bool {
+    bytes >= RECHECK_LARGE_BYTES
+        || crate::inplace::shown_elsewhere_at_least(
+            address as usize & !0xffff,
+            address.saturating_add(bytes) as usize,
+            RECHECK_ALIASED_BLOCKS,
+        )
+}
+
+fn first_texture_recheck(throttled: bool, changed_in_place: bool) -> u64 {
+    if throttled {
+        RECHECK_FRAMES_THROTTLED[0]
+    } else if changed_in_place {
+        let soon = if recheck_soon() { 1 } else { RECHECK_FRAMES[0] };
+        soon.max(RECHECK_REUPLOAD_COOLDOWN_FRAMES)
+    } else {
+        RECHECK_FRAMES[0]
+    }
+}
+
+fn next_texture_recheck(unchanged_looks: u8, changed_in_place: bool, throttled: bool) -> Option<(u8, u64)> {
+    let table: &[u64] = if throttled {
+        &RECHECK_FRAMES_THROTTLED
+    } else {
+        &RECHECK_FRAMES
+    };
     let next = usize::from(unchanged_looks) + 1;
-    if let Some(&wait) = RECHECK_FRAMES.get(next) {
+    if let Some(&wait) = table.get(next) {
         Some((next as u8, wait))
     } else {
-        changed_in_place.then_some((unchanged_looks, RECHECK_FRAMES[RECHECK_FRAMES.len() - 1]))
+        changed_in_place.then_some((unchanged_looks, table[table.len() - 1]))
     }
 }
 
@@ -2909,14 +2943,26 @@ impl State {
             // title paints all the time through another view of their pages
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
-            let mut again_in = RECHECK_FRAMES[0];
             let mut changed_in_place = false;
+            let mut checked_throttled = false;
             if let Some(mut checked) = host.texture_slot_checked(index, write) {
-                let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
+                let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, throttled, .. } =
                     checked;
+                checked_throttled = throttled;
+                if checked.changed_in_place
+                    && frame.saturating_sub(uploaded) < RECHECK_REUPLOAD_COOLDOWN_FRAMES
+                {
+                    host.texture_slot_recheck(
+                        index,
+                        write,
+                        uploaded + RECHECK_REUPLOAD_COOLDOWN_FRAMES,
+                        checked,
+                    );
+                    continue;
+                }
                 if crate::texture::fingerprint(at, len) == fingerprint {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match next_texture_recheck(unchanged_looks, checked.changed_in_place) {
+                    match next_texture_recheck(unchanged_looks, checked.changed_in_place, throttled) {
                         Some((looks, wait)) => {
                             checked.unchanged_looks = looks;
                             host.texture_slot_recheck(index, write, frame + wait, checked);
@@ -2926,9 +2972,6 @@ impl State {
                     continue;
                 }
                 changed_in_place = true;
-                if recheck_soon() {
-                    again_in = 1;
-                }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
@@ -2952,10 +2995,12 @@ impl State {
                 }
             }
             let schedule_recheck = |address, bytes| {
+                let throttled = checked_throttled || is_throttled_recheck(address, bytes);
+                let wait = first_texture_recheck(throttled, changed_in_place);
                 host.texture_slot_recheck(
                     index,
                     write,
-                    frame + again_in,
+                    frame + wait,
                     TextureRecheck {
                         address,
                         bytes,
@@ -2963,6 +3008,7 @@ impl State {
                         unchanged_looks: 0,
                         uploaded: frame,
                         changed_in_place,
+                        throttled,
                     },
                 );
             };
@@ -5333,20 +5379,40 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_texture_recheck, staging_budget_per_frame};
+    use super::{
+        RECHECK_REUPLOAD_COOLDOWN_FRAMES, first_texture_recheck, is_throttled_recheck,
+        next_texture_recheck, staging_budget_per_frame,
+    };
 
     #[test]
     fn only_previously_changed_textures_keep_the_final_recheck_interval() {
         for changed in [false, true] {
-            assert_eq!(next_texture_recheck(0, changed), Some((1, 12)));
-            assert_eq!(next_texture_recheck(1, changed), Some((2, 40)));
-            assert_eq!(next_texture_recheck(2, changed), Some((3, 120)));
-            assert_eq!(next_texture_recheck(3, changed), Some((4, 400)));
+            assert_eq!(next_texture_recheck(0, changed, false), Some((1, 12)));
+            assert_eq!(next_texture_recheck(1, changed, false), Some((2, 40)));
+            assert_eq!(next_texture_recheck(2, changed, false), Some((3, 120)));
+            assert_eq!(next_texture_recheck(3, changed, false), Some((4, 400)));
         }
-        assert_eq!(next_texture_recheck(4, false), None);
-        let (looks, wait) = next_texture_recheck(4, true).unwrap();
+        assert_eq!(next_texture_recheck(4, false, false), None);
+        let (looks, wait) = next_texture_recheck(4, true, false).unwrap();
         assert_eq!((looks, wait), (4, 400));
-        assert_eq!(next_texture_recheck(looks, true), Some((4, 400)));
+        assert_eq!(next_texture_recheck(looks, true, false), Some((4, 400)));
+    }
+
+    #[test]
+    fn throttled_recheck_uses_extended_cadence_and_enforces_cooldown() {
+        assert!(!is_throttled_recheck(0x1000_0000, 172 << 10));
+        assert!(is_throttled_recheck(0x1000_0000, 1 << 20));
+        assert_eq!(first_texture_recheck(false, false), 4);
+        assert_eq!(
+            first_texture_recheck(false, true),
+            RECHECK_REUPLOAD_COOLDOWN_FRAMES
+        );
+        assert_eq!(first_texture_recheck(true, false), 120);
+        assert_eq!(first_texture_recheck(true, true), 120);
+
+        assert_eq!(next_texture_recheck(0, false, true), Some((1, 400)));
+        assert_eq!(next_texture_recheck(1, false, true), None);
+        assert_eq!(next_texture_recheck(1, true, true), Some((1, 400)));
     }
 
     #[test]

@@ -1597,39 +1597,56 @@ fn streamed_mip_levels(r: &Resource) -> Option<u32> {
         .then_some(levels)
 }
 
+/// Minimum shorter-side dimension in texels eligible for [`drop_levels`] so
+/// character skin/face and UI textures (`512x512` / `1024x1024`) keep full
+/// detail while large (`>= 2048x2048`) world textures drop their top mip(s).
+const DROP_MIPS_MIN_SIDE: u64 = 2048;
+
 /// How many of its largest levels the host copy of a texture described by
 /// `desc` leaves out (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; 0, the
 /// default, leaves out none). Each level left out divides the
-/// texture's bytes by about four: on an 8 GB card the textures picked by index
-/// stop at the memory budget with about 15,000 more due, and the GPU time
-/// per frame triples (RTX 4060 Ti, first room). Only 2D textures the
-/// title fills ([`fills`]), arrays and cubes included, at least 512 texels
-/// on their shorter side, whose sides the levels left out halve exactly
-/// into whole 4-texel blocks: host level `m` is then title level `m + N`
+/// texture's bytes by about four. Only 2D non-array textures the
+/// title fills ([`fills`], excluding render targets, depth, and UAVs)
+/// with `sample_count == 1` and both sides at least [`DROP_MIPS_MIN_SIDE`]
+/// (2048 texels) whose sides the levels left out halve exactly
+/// into whole 4-texel blocks qualify: host level `m` is then title level `m + N`
 /// texel for texel. Shaders see the texture at half the size per level
 /// left out: views shift their levels ([`shift_levels`]), and copies
 /// between such a texture and another are skipped (`list.rs` `unlike`).
 #[cfg(windows)]
-pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
+fn drop_levels_for(desc: &ResourceDesc, configured: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    if configured == 0
+        || !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.sample_count > 1
+        || desc.mip_levels < 5
+    {
+        return 0;
+    }
+    let n = configured
+        .min(4)
+        .min(u32::from(desc.mip_levels).saturating_sub(1));
+    let (w, h) = (desc.width, u64::from(desc.height));
+    let whole = |side: u64| side % (4 << n) == 0;
+    if n == 0 || w.min(h) < DROP_MIPS_MIN_SIDE || !whole(w) || !whole(h) {
+        return 0;
+    }
+    n
+}
+
+#[cfg(windows)]
+pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let n = *N.get_or_init(|| {
+    let configured = *N.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_DROP_MIPS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(0)
             .min(4)
     });
-    if n == 0 || !fills(desc) || desc.dimension != TEXTURE_2D || desc.depth_or_array_size != 1 || desc.sample_count > 1 || desc.mip_levels < 5 {
-        return 0;
-    }
-    let n = n.min(u32::from(desc.mip_levels).saturating_sub(1));
-    let (w, h) = (desc.width, u64::from(desc.height));
-    let whole = |side: u64| side % (4 << n) == 0;
-    if n == 0 || w.min(h) < 512 || !whole(w) || !whole(h) {
-        return 0;
-    }
-    n
+    drop_levels_for(desc, configured)
 }
 
 /// [`drop_levels`] of title resource `this`; 0 for buffers and null.
@@ -4574,7 +4591,7 @@ mod tests {
             ),
             (512 >> drop, 512 >> drop, 1, 8 - drop as u16)
         );
-        if std::env::var("VICTORY_TEXTURE_DROP_MIPS").as_deref() == Ok("1") { assert_eq!(drop, 1); }
+        if std::env::var("VICTORY_TEXTURE_DROP_MIPS").as_deref() == Ok("1") { assert_eq!(drop, 0); }
         let source = make(buffer(2048), 0);
         let output = make(buffer(4096), 0);
         let (input, _) = buffer_bytes(source).unwrap();
@@ -5593,7 +5610,7 @@ float4 lit() : SV_Target { return 1.0; }
     fn a_configured_mip_floor_does_not_regrow_forever() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if crate::host::host().is_none() || !held_copies() { return; }
-        let desc = [3u32, 0, 0, 0, 1024, 0, 1024, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let desc = [3u32, 0, 0, 0, 2048, 0, 2048, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
         // SAFETY: the words have the exact resource-description layout.
         let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
         let floor = drop_levels(&d);
@@ -5640,6 +5657,46 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(twin_room(0));
         assert!(twin_room(65_535));
         assert!(!twin_room(65_536));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drop_levels_for_preserves_targets_and_sub_2048_textures() {
+        let mut d = ResourceDesc {
+            dimension: 3, // TEXTURE_2D
+            alignment: 0,
+            width: 2048,
+            height: 2048,
+            depth_or_array_size: 1,
+            mip_levels: 11,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert_eq!(drop_levels_for(&d, 0), 0);
+        assert_eq!(drop_levels_for(&d, 1), 1);
+
+        let big = ResourceDesc { width: 4096, height: 4096, mip_levels: 12, ..d };
+        assert_eq!(drop_levels_for(&big, 1), 1);
+
+        // Character skin/face textures (< 2048 on either side) keep full resolution.
+        for (w, h, mips) in [(512, 512, 8), (1024, 1024, 10), (2048, 1024, 10)] {
+            let sub = ResourceDesc { width: w, height: h, mip_levels: mips, ..d };
+            assert_eq!(drop_levels_for(&sub, 1), 0, "expected {w}x{h} to preserve mips");
+        }
+
+        // Render targets (0x1), depth/stencil (0x2), UAVs (0x4), MSAA, and arrays stay untouched.
+        for flags in [0x1, 0x2, 0x4] {
+            let rt = ResourceDesc { flags, ..d };
+            assert_eq!(drop_levels_for(&rt, 1), 0, "expected flags {flags:#x} to preserve mips");
+        }
+        d.sample_count = 4;
+        assert_eq!(drop_levels_for(&d, 1), 0);
+        d.sample_count = 1;
+        d.depth_or_array_size = 2;
+        assert_eq!(drop_levels_for(&d, 1), 0);
     }
 }
 
