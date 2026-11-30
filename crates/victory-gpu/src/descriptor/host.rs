@@ -1439,6 +1439,45 @@ fn raw_twins() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEWS").is_none_or(|v| v != "0"))
 }
 
+/// Preferred shader-visible view heap capacities probed from largest to
+/// smallest before falling back to [`PORTABLE_VIEWS`].
+///
+/// `1_550_000` (or `1_508_000`) accommodates titles requesting ~1.25M views
+/// (`1_245_184`) plus [`DYNAMIC`] (`262_144`) dynamic slots and the trailing
+/// null slot (`1_507_329` total) on drivers that reject `1 << 21` (`2_097_152`).
+const CANDIDATE_VIEWS: &[u32] = &[
+    UNCAPPED_VIEWS,
+    2_000_000,
+    1_750_000,
+    1_600_000,
+    1_550_000,
+    1_508_000,
+    1_500_000,
+    1_250_000,
+];
+
+fn select_view_heap_size(
+    twins: bool,
+    asked_limit: Option<u32>,
+    mut fits: impl FnMut(u32) -> bool,
+) -> u32 {
+    if twins {
+        return RAW_TWINS;
+    }
+    if let Some(limit) = asked_limit {
+        let clamped = limit.saturating_add(1).min(UNCAPPED_VIEWS).max(PORTABLE_VIEWS);
+        if fits(clamped) {
+            return clamped;
+        }
+    }
+    for &candidate in CANDIDATE_VIEWS {
+        if fits(candidate) {
+            return candidate;
+        }
+    }
+    PORTABLE_VIEWS
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -1473,14 +1512,11 @@ pub(crate) fn probe_view_limit() {
         if twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         }
+        let asked_limit = std::env::var("VICTORY_VIEW_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
         // (The twins lie past the null slot.)
-        let views = if twins {
-            RAW_TWINS
-        } else if fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
-        };
+        let views = select_view_heap_size(twins, asked_limit, fits);
         tracing::info!(
             views,
             raw_twins = twins,
@@ -1510,16 +1546,18 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        return asked
+            .map(|n| n.clamp(1 << 16, null.saturating_sub(1).max(1 << 16)))
+            .unwrap_or(DYNAMIC);
     }
+    let most = asked.unwrap_or(DYNAMIC << 2);
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
@@ -6620,5 +6658,21 @@ mod bake_flip_tests {
         assert_eq!(got, pattern);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn select_view_heap_size_picks_largest_supported_candidate() {
+        assert_eq!(select_view_heap_size(true, None, |_| true), RAW_TWINS);
+        assert_eq!(select_view_heap_size(false, None, |n| n <= 1_600_000), 1_600_000);
+        assert_eq!(select_view_heap_size(false, None, |n| n <= 1_500_000), 1_500_000);
+        assert_eq!(select_view_heap_size(false, Some(1_549_999), |n| n <= 1_600_000), 1_550_000);
+        assert_eq!(select_view_heap_size(false, None, |n| n <= PORTABLE_VIEWS), PORTABLE_VIEWS);
+    }
+
+    #[test]
+    fn host_view_heap_limit_probe_fits_at_least_portable_views() {
+        probe_view_limit();
+        let limit = victory_shader::emit::view_heap_limit();
+        assert!(limit >= PORTABLE_VIEWS - 1);
     }
 }

@@ -523,6 +523,7 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        send::trim_spare();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -9812,8 +9813,7 @@ impl Host {
         }
     }
 
-    /// A buffer in the upload heap, mapped for writing.
-    pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    fn try_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9836,7 +9836,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -9850,16 +9850,30 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
-                })
-        };
-        #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "an upload buffer".into());
+                })?;
         }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
+        let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        #[cfg(feature = "diagnostics")]
+        crate::book::made(&buffer, || "an upload buffer".into());
+        Ok((buffer, data.cast()))
+    }
+
+    /// A buffer in the upload heap, mapped for writing. On `E_OUTOFMEMORY`,
+    /// reclaims idle upload pools once before failing.
+    pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        match self.try_upload_buffer(size) {
+            Ok(made) => Some(made),
+            Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+                reclaim_host_upload_memory();
+                match self.try_upload_buffer(size) {
+                    Ok(made) => Some(made),
+                    Err(retry_err) => {
+                        crate::residency::allocation_error(&retry_err);
+                        tracing::warn!(error = %retry_err, size, "no upload buffer");
+                        None
+                    }
+                }
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -9867,6 +9881,78 @@ impl Host {
             }
         }
     }
+
+    /// Like [`Host::upload_buffer`], but steps down from `preferred` by
+    /// halves down to `min_size` (after reclaiming idle upload pools) if
+    /// `E_OUTOFMEMORY` prevents allocating the full `preferred` block.
+    pub(crate) fn upload_buffer_stepped(
+        &self,
+        preferred: u64,
+        min_size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8, u64)> {
+        let sizes = stepped_upload_sizes(preferred, min_size);
+        let mut reclaimed = false;
+        let mut last_err = None;
+        let mut idx = 0;
+        while idx < sizes.len() {
+            let size = sizes[idx];
+            match self.try_upload_buffer(size) {
+                Ok((buffer, data)) => {
+                    if size < preferred {
+                        tracing::info!(
+                            requested = preferred,
+                            granted = size,
+                            "upload buffer stepped down after E_OUTOFMEMORY"
+                        );
+                    }
+                    return Some((buffer, data, size));
+                }
+                Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+                    last_err = Some(e);
+                    if !reclaimed {
+                        reclaimed = true;
+                        reclaim_host_upload_memory();
+                        continue;
+                    }
+                    idx += 1;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, size = min_size.max(preferred.min(min_size)), "no upload buffer");
+        }
+        None
+    }
+}
+
+/// Candidate buffer sizes stepping down by halves from `preferred` to `min_size`.
+fn stepped_upload_sizes(preferred: u64, min_size: u64) -> Vec<u64> {
+    let min_size = min_size.max(1);
+    let mut current = preferred.max(min_size);
+    let mut out = Vec::new();
+    loop {
+        out.push(current);
+        if current <= min_size {
+            break;
+        }
+        let next = (current / 2).max(min_size);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    out
+}
+
+fn reclaim_host_upload_memory() {
+    crate::pool::trim_staging();
+    send::trim_spare();
+    trim_spare_chunks();
 }
 
 /// The swap chain formats a presented texture can be copied into: its own
@@ -11439,6 +11525,19 @@ mod spare {
             assert_eq!(spare_limit(Some(0), keep, limited), 0);
         }
         assert_eq!(spare_limit(Some(u64::MAX), true, false), u64::MAX);
+    }
+
+    #[test]
+    fn stepped_upload_sizes_halves_from_64_mib_down_to_8_mib() {
+        assert_eq!(
+            super::stepped_upload_sizes(64 << 20, 8 << 20),
+            vec![64 << 20, 32 << 20, 16 << 20, 8 << 20]
+        );
+        assert_eq!(
+            super::stepped_upload_sizes(64 << 20, 20 << 20),
+            vec![64 << 20, 32 << 20, 20 << 20]
+        );
+        assert_eq!(super::stepped_upload_sizes(8 << 20, 8 << 20), vec![8 << 20]);
     }
 
     /// Kept things come back by size, the last given first, and nothing is

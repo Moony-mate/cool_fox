@@ -87,6 +87,21 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
+/// Halve arena block count down to the minimum `min_blocks` needed if virtual
+/// or commit pressure rejects the full 4 MiB arena reservation.
+fn reserve_stepped(preferred_blocks: usize, min_blocks: usize) -> Option<(usize, usize)> {
+    let mut blocks = preferred_blocks.max(min_blocks);
+    loop {
+        if let Some(at) = reserve(blocks * BLOCK) {
+            return Some((blocks, at));
+        }
+        if blocks <= min_blocks {
+            return None;
+        }
+        blocks = (blocks / 2).max(min_blocks);
+    }
+}
+
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {
@@ -98,8 +113,8 @@ impl Upload {
         let (a, first) = match found {
             Some(place) => place,
             None => {
-                let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let preferred = n.max(ARENA / BLOCK);
+                let (blocks, at) = reserve_stepped(preferred, n)?;
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });

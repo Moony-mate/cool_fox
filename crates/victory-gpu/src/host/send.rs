@@ -128,6 +128,9 @@ fn kept() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
     });
+    if asked.is_none() && crate::residency::limited_host_ram() {
+        return 256 << 20;
+    }
     kept_for(asked, on_card())
 }
 
@@ -152,21 +155,23 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+fn memory(host: &Host, req_size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= req_size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+    let min_size = req_size.max(64 << 10).next_multiple_of(64 << 10);
+    let preferred = req_size.max(8 << 20).next_power_of_two();
+    let (buffer, data, size) = if on_card() {
+        host.mapped_card_buffer(preferred, false)
+            .map(|(b, d)| (b, d, preferred))?
+    } else {
+        host.upload_buffer_stepped(preferred, min_size)?
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
@@ -174,6 +179,17 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
     })
+}
+
+/// Drops idle spare send buffers under host commit pressure.
+pub(super) fn trim_spare() {
+    let freed = {
+        let Ok(mut spare) = SPARE.try_lock() else {
+            return;
+        };
+        std::mem::take(&mut *spare)
+    };
+    drop(freed);
 }
 
 /// The submission has run.
