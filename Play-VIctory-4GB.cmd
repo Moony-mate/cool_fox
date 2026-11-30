@@ -35,7 +35,7 @@ if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.4"
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
 if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
 if not defined VICTORY_WIDE_BACK set "VICTORY_WIDE_BACK=1"
-if not defined VICTORY_CARD_REHASH_RUNS set "VICTORY_CARD_REHASH_RUNS=1"
+if not defined VICTORY_CARD_REHASH_RUNS set "VICTORY_CARD_REHASH_RUNS=0"
 if not defined VICTORY_JOIN_COPIES set "VICTORY_JOIN_COPIES=1"
 if not defined VICTORY_INDIRECT_WINDOW set "VICTORY_INDIRECT_WINDOW=1"
 if not defined VICTORY_RELAY_COPY set "VICTORY_RELAY_COPY=1"
@@ -80,7 +80,7 @@ rem Last-resort wave-wide lowering for compute shaders that reject every other
 rem wave64->wave32 form: two host wave32s run as one console wave64, exchanging
 rem lanes. Without this, 3 compute shaders drop all their dispatches every frame.
 if not defined VICTORY_WAVE_WIDE set "VICTORY_WAVE_WIDE=last"
-if not defined VICTORY_LOG set "VICTORY_LOG=warn"
+if not defined VICTORY_LOG set "VICTORY_LOG=info"
 
 rem Every session logs to logs\session-<date>-<time>.log (UTC) beside this
 rem launcher (victory.exe keeps the newest 20), so a run can be looked at after
