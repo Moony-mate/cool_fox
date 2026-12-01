@@ -1494,20 +1494,44 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
+fn snapshot_pool_cap_bytes() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb << 20)
+    })
+}
+
 /// Rolling active reuse budget `(max_total, max_single)` for snapshot buffers.
 /// Active frames allocate ~250 MB/frame of snapshots across 1-64 MiB buffers;
 /// dropping `max_total` or `max_single` to 0 forces every frame to `VirtualAlloc`
 /// + `VirtualFree` 250 MB/frame (`stat::DONE` 164-371 ms) without saving peak commit.
-fn snapshot_pool_limits(limited_ram: bool, pressured: bool, critical: bool) -> (usize, usize) {
-    if critical {
-        (160 << 20, 64 << 20)
-    } else if pressured {
-        (192 << 20, 64 << 20)
-    } else if limited_ram {
-        (256 << 20, 64 << 20)
-    } else {
+fn snapshot_pool_limits_with_cap(
+    limited_ram: bool,
+    pressured: bool,
+    critical: bool,
+    cap: Option<usize>,
+) -> (usize, usize) {
+    let (mut max_total, mut max_single) = if !limited_ram {
         (512 << 20, usize::MAX)
+    } else if critical {
+        (64 << 20, 32 << 20)
+    } else if pressured {
+        (96 << 20, 48 << 20)
+    } else {
+        (160 << 20, 64 << 20)
+    };
+    if let Some(cap) = cap {
+        max_total = max_total.min(cap);
+        max_single = max_single.min(cap);
     }
+    (max_total, max_single)
+}
+
+fn snapshot_pool_limits(limited_ram: bool, pressured: bool, critical: bool) -> (usize, usize) {
+    snapshot_pool_limits_with_cap(limited_ram, pressured, critical, snapshot_pool_cap_bytes())
 }
 
 fn trim_snapshot_pool_locked(
@@ -2764,6 +2788,8 @@ mod merge_tests {
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Bytes of live loose window `Shadow` objects (`self.window && self.place.is_none()`).
+static WINDOW_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Shadow {
     fn drop(&mut self) {
@@ -2774,6 +2800,9 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.window {
+            WINDOW_LIVE_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -3108,28 +3137,46 @@ fn window_idle_ms() -> Option<u64> {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
+    sweep_idle_shadows(false);
+}
+
+pub(crate) fn let_go_idle_nonblocking() {
+    sweep_idle_shadows(true);
+}
+
+fn sweep_idle_shadows(nonblocking: bool) {
+    let critical = crate::residency::critical_pressure() || crate::residency::critical_commit();
+    let pressured = critical || crate::residency::pressured();
+    let idle_frames = if critical { 1 } else if pressured { 2 } else { 4 };
     let idle_ms = crate::texture::idle_ms(
         window_idle_ms(),
         crate::host::ram_idle_ms(crate::host::available_physical_ram()),
     );
+    let eff_idle_ms = if critical { idle_ms.min(1_000) } else { idle_ms };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            Vec::new()
+        let map = if nonblocking {
+            LOOSE.try_write().ok()
         } else {
+            Some(LOOSE.write().unwrap_or_else(|e| e.into_inner()))
+        };
+        if let Some(mut map) = map
+            && !map.is_empty()
+        {
             let idle: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(_, s)| {
                     Arc::strong_count(s) == 1
-                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), eff_idle_ms, idle_frames)
                         && crate::host::references(&s.buffer) == 1
+                        && s.card.as_ref().is_none_or(|c| crate::host::references(&c.staging) == 1)
                 })
                 .map(|(key, _)| *key)
                 .collect();
             idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        } else {
+            Vec::new()
         }
     };
     if !gone.is_empty() {
@@ -3149,31 +3196,106 @@ pub(crate) fn let_go_idle() {
     let exact_idle_ms = {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_TRIM").is_some_and(|v| v == "1")) {
-            idle_ms.min(if crate::residency::pressured() { 10_000 } else { 60_000 })
+            eff_idle_ms.min(if pressured { 10_000 } else { 60_000 })
         } else {
-            idle_ms
+            eff_idle_ms
         }
     };
     let exact_gone: Vec<Arc<Shadow>> = {
-        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, map) = &mut *guard;
-        if map.is_empty() {
-            Vec::new()
+        let guard = if nonblocking {
+            EXACT.try_lock().ok()
         } else {
+            Some(EXACT.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        if let Some(mut guard) = guard
+            && !guard.1.is_empty()
+        {
+            let (_, map) = &mut *guard;
             let idle: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(_, (s, _))| {
                     Arc::strong_count(s) == 1
-                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), exact_idle_ms, IDLE_FRAMES)
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), exact_idle_ms, idle_frames)
                         && crate::host::references(&s.buffer) == 1
                 })
                 .map(|(key, _)| *key)
                 .collect();
             idle.into_iter().filter_map(|key| map.remove(&key).map(|(s, _)| s)).collect()
+        } else {
+            Vec::new()
         }
     };
     for shadow in exact_gone {
         crate::host::retire(shadow);
+    }
+    // Sweep idle unwritten `BUFFERS` copies (especially non-carded buffers
+    // holding System RAM / WDDM shared memory when card quota fills up).
+    let buffer_trim_on = {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        ON.get_or_init(|| match std::env::var("VICTORY_BUFFER_TRIM").ok().as_deref() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        })
+        .unwrap_or_else(crate::residency::limited_host_ram)
+    };
+    if buffer_trim_on {
+        let buf_idle_ms = if critical {
+            idle_ms.min(1_000)
+        } else if pressured {
+            idle_ms.min(5_000)
+        } else {
+            idle_ms.min(15_000)
+        };
+        let buffers_gone: Vec<Arc<Shadow>> = {
+            let map = if nonblocking {
+                BUFFERS.try_write().ok()
+            } else {
+                Some(buffers())
+            };
+            if let Some(mut map) = map {
+                let has_candidate = map.values().any(|entry| {
+                    entry.shadow.as_ref().is_some_and(|s| {
+                        s.place.is_none()
+                            && !s.written()
+                            && crate::host::long_ago(s.used.load(Ordering::Relaxed), buf_idle_ms, idle_frames)
+                    })
+                });
+                if !has_candidate {
+                    Vec::new()
+                } else {
+                    // Invalidate `FOUND` before checking `Arc::strong_count` so no
+                    // lockless reader can promote a weak ref concurrently with take().
+                    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+                    let mut retired = Vec::new();
+                    for entry in map.values_mut() {
+                        let evict = entry.shadow.as_ref().is_some_and(|s| {
+                            s.place.is_none()
+                                && !s.written()
+                                && Arc::strong_count(s) == 1
+                                && crate::host::long_ago(s.used.load(Ordering::Relaxed), buf_idle_ms, idle_frames)
+                                && crate::host::references(&s.buffer) == 1
+                                && s.card.as_ref().is_none_or(|c| crate::host::references(&c.staging) == 1)
+                        });
+                        if evict && let Some(s) = entry.shadow.take() {
+                            retired.push(s);
+                        }
+                    }
+                    retired
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        if !buffers_gone.is_empty() {
+            let (went, bytes) = (buffers_gone.len(), buffers_gone.iter().map(|s| s.len).sum::<u64>());
+            crate::host::trail(|| {
+                format!("sweep: {went} host copies of title buffers let go ({} KiB), idle and unwritten", bytes >> 10)
+            });
+        }
+        for shadow in buffers_gone {
+            crate::host::retire(shadow);
+        }
     }
 }
 
@@ -3183,15 +3305,7 @@ pub(crate) fn live_bytes() -> u64 {
 }
 
 pub(crate) fn loose_bytes() -> u64 {
-    let Ok(loose) = LOOSE.try_read() else {
-        return 0;
-    };
-    let mut seen = std::collections::HashSet::new();
-    loose
-        .values()
-        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
-        .map(|s| s.len)
-        .sum()
+    WINDOW_LIVE_BYTES.load(Ordering::Relaxed)
 }
 
 pub(crate) fn exact_bytes() -> u64 {
@@ -5337,9 +5451,17 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+fn touch_used(shadow: &Shadow) {
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        touch_used(&shadow);
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -5348,6 +5470,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                touch_used(shadow);
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -5440,6 +5563,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
         entry.shadow = Some(shadow);
+    } else if let Some(shadow) = &entry.shadow {
+        touch_used(shadow);
     }
     entry.shadow.clone()
 }
@@ -5756,6 +5881,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        WINDOW_LIVE_BYTES.fetch_add(shadow.len, Ordering::Relaxed);
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -5791,6 +5917,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    WINDOW_LIVE_BYTES.fetch_add(shadow.len, Ordering::Relaxed);
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
@@ -6241,14 +6368,16 @@ mod write_combined_tests {
 
 #[cfg(test)]
 mod snapshot_pool_tests {
-    use super::{snapshot_pool_limits, trim_snapshot_pool_locked};
+    use super::{snapshot_pool_limits_with_cap, trim_snapshot_pool_locked};
 
     #[test]
     fn snapshot_pool_limits_keep_active_reuse_and_trim_drops_oversized_and_stale_buffers() {
-        assert_eq!(snapshot_pool_limits(true, false, false), (256 << 20, 64 << 20));
-        assert_eq!(snapshot_pool_limits(true, true, false), (192 << 20, 64 << 20));
-        assert_eq!(snapshot_pool_limits(true, true, true), (160 << 20, 64 << 20));
-        assert_eq!(snapshot_pool_limits(false, false, false), (512 << 20, usize::MAX));
+        assert_eq!(snapshot_pool_limits_with_cap(true, false, false, None), (160 << 20, 64 << 20));
+        assert_eq!(snapshot_pool_limits_with_cap(true, true, false, None), (96 << 20, 48 << 20));
+        assert_eq!(snapshot_pool_limits_with_cap(true, true, true, None), (64 << 20, 32 << 20));
+        assert_eq!(snapshot_pool_limits_with_cap(false, false, false, None), (512 << 20, usize::MAX));
+        assert_eq!(snapshot_pool_limits_with_cap(true, false, false, Some(64 << 20)), (64 << 20, 64 << 20));
+        assert_eq!(snapshot_pool_limits_with_cap(true, true, true, Some(16 << 20)), (16 << 20, 16 << 20));
 
         let mut pool = vec![
             (Vec::<u8>::with_capacity(80 << 20), 10_000),

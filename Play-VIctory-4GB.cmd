@@ -59,15 +59,27 @@ if not defined VICTORY_DYNAMIC_SLOTS set "VICTORY_DYNAMIC_SLOTS=65536"
 
 :: 4 GB VRAM & 16 GB RAM tuning
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
-if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=512"
-if not defined VICTORY_WINDOW_KB set "VICTORY_WINDOW_KB=512"
+if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=1024"
+if not defined VICTORY_WINDOWS_BAR_MB set "VICTORY_WINDOWS_BAR_MB=1536"
+if not defined VICTORY_MEMORY_CARD_MB set "VICTORY_MEMORY_CARD_MB=0"
+if not defined VICTORY_WINDOW_KB set "VICTORY_WINDOW_KB=256"
 if not defined VICTORY_WINDOW_TAILS set "VICTORY_WINDOW_TAILS=1"
-if not defined VICTORY_WINDOW_IDLE_MS set "VICTORY_WINDOW_IDLE_MS=2000"
+if not defined VICTORY_WINDOW_IDLE_MS set "VICTORY_WINDOW_IDLE_MS=1000"
 if not defined VICTORY_EXACT_TRIM set "VICTORY_EXACT_TRIM=1"
+if not defined VICTORY_BUFFER_TRIM set "VICTORY_BUFFER_TRIM=1"
 if not defined VICTORY_PLACED_NORMAL set "VICTORY_PLACED_NORMAL=1"
-if not defined VICTORY_SCRATCH_SPARE_MB set "VICTORY_SCRATCH_SPARE_MB=32"
+if not defined VICTORY_SCRATCH_SPARE_MB set "VICTORY_SCRATCH_SPARE_MB=16"
 if not defined VICTORY_POOL_BLOCK_MB set "VICTORY_POOL_BLOCK_MB=4"
+if not defined VICTORY_TEXTURE_BLOCK_MB set "VICTORY_TEXTURE_BLOCK_MB=4"
+if not defined VICTORY_POOL_MAX_KB set "VICTORY_POOL_MAX_KB=512"
+if not defined VICTORY_STAGING_SPARES set "VICTORY_STAGING_SPARES=1"
+if not defined VICTORY_SNAPSHOT_POOL_MB set "VICTORY_SNAPSHOT_POOL_MB=64"
+if not defined VICTORY_BURY_LAG set "VICTORY_BURY_LAG=4"
+if not defined VICTORY_LIST_IDLE_TRIM_S set "VICTORY_LIST_IDLE_TRIM_S=10"
+if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=8"
 if not defined VICTORY_DSTORAGE_RAM_ACCOUNTING set "VICTORY_DSTORAGE_RAM_ACCOUNTING=1"
+rem Matches scripts\play.ps1 -SkipRayWork (scripts\rt_work_off_hashes.txt): skips RT-only skinning/gather passes when BVH is off.
+if not defined VICTORY_SKIP_PIPELINES set "VICTORY_SKIP_PIPELINES=6b39336022e5e663,81dc252c4d183e30,ced45910ad577dcb,2cb480030989538a,207bf7d2f14a87e6,3cf39f4495b908d0,c7aef9c89f12051f,cb90a66c7fe122aa,96d1ef386a0ddcfb,ca2c77616107b128,822e62ded676ef45,c7213dc64c67638b,d28b4922384831fe,cd34b8dd52ee5c0c,9db486cee396e315,82a2ad6d07417d36,827b309e779552d7,90a0692af4320129,9ffcaff533995118,904e7a51e3fab26c,b8e420aac4197681,dd24ff46af3ae6ee,60b09004fef7f2f1,8f9eb68d0c6dd5cf,71ab19b0a4669299,d3022ba8427bc72c,77edaab306206e9a,4518151afe8c6c09,c968414adaaeb93d,e06a21f3cea46973,b5a672a450b321e2,f16876929fa64f9f,878933b499cfa14d,75bd00da58a1615c,023439f44041b689,aff8936db59182b7,a567b9ef845fb680,409e2cddc90b6d0d,952fd529dd779b27,1a77e876755eff12,64fe9fa3cb71d57f,ce33eeaaf36bce05,cfd83392ec9ae408"
 rem Default 3072 MB reserved for render targets — leaves ~1 GB for textures on 4 GB VRAM. 1024 gives the texture queue more headroom.
 if not defined VICTORY_CARD_ROOM_FOR_TARGETS_MB set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=2048"
 rem Skip write-back of shader writes in WC copies >= 1 MB: saves ~360 MB/frame of compare/fetch/merge (VIctory-NVIDIA).
@@ -96,5 +108,5 @@ rem the window is closed. Set VICTORY_LOG_FILE or VICTORY_LOG_DIR to log elsewhe
 if not defined VICTORY_LOG_FILE if not defined VICTORY_LOG_DIR set "VICTORY_LOG_DIR=%~dp0logs"
 if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=1"
 if not defined VICTORY_MIP_BIAS set "VICTORY_MIP_BIAS=1.5"
-"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
+"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%

@@ -29,19 +29,38 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
 
-/// The size of a block of textures: `VICTORY_TEXTURE_BLOCK_MB` (4 to 64, a
-/// power of two; 64 unless set). A block goes back to the card only when no
-/// texture is left in it; while the title streams textures in and out, a
-/// third of 64 MiB blocks stood free in pieces (0.95 of 3.07 GB) on a card
-/// over its budget, and smaller ones empty out more often.
+/// The size of a block of textures: `VICTORY_TEXTURE_BLOCK_MB` or
+/// `VICTORY_POOL_BLOCK_MB` (4 to 64, a power of two; 64 unless set). A block
+/// goes back to the card only when no texture is left in it; while the title
+/// streams textures in and out, a third of 64 MiB blocks stood free in pieces
+/// (0.95 of 3.07 GB) on a card over its budget, and smaller ones empty out more
+/// often.
 fn texture_block() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_BLOCK_MB")
+        ["VICTORY_TEXTURE_BLOCK_MB", "VICTORY_POOL_BLOCK_MB"]
+            .into_iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|mb| (4..=64).contains(mb) && mb.is_power_of_two())
+            })
+            .map_or(BLOCK, |mb| mb << 20)
+    })
+}
+
+/// Optional maximum allocation size eligible for the texture block pool
+/// (`VICTORY_POOL_MAX_KB`, in KiB). Larger textures get committed resources
+/// so a single large mip chain cannot pin a 4-64 MiB block after neighbors free.
+fn texture_pool_max_bytes() -> Option<u64> {
+    static MAX: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_POOL_MAX_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|mb| (4..=64).contains(mb) && mb.is_power_of_two())
-            .map_or(BLOCK, |mb| mb << 20)
+            .filter(|&kb| kb > 0)
+            .map(|kb| kb << 10)
     })
 }
 /// Blocks with nothing in them that are kept. This and the other counts of
@@ -99,13 +118,24 @@ fn texture_spares_for(memory: Option<[u64; 4]>, keep: bool, pressure: bool, crit
     spares(memory, keep)
 }
 
+fn configured_staging_spares() -> usize {
+    static ASKED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_SPARES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(STAGING_KEPT, |v| v.min(STAGING_KEPT))
+    })
+}
+
 fn staging_spares_for(limit: usize, limited_ram: bool, pressure: bool, critical: bool) -> usize {
+    let cap = configured_staging_spares();
     if critical || pressure {
         0
     } else if limited_ram {
-        limit.min(1)
+        limit.min(1).min(cap)
     } else {
-        limit
+        limit.min(cap)
     }
 }
 
@@ -755,6 +785,9 @@ pub(crate) unsafe fn texture(
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
+        return None;
+    }
+    if texture_pool_max_bytes().is_some_and(|max_bytes| info.SizeInBytes > max_bytes) {
         return None;
     }
     let mut pool = lock(&TEXTURES);

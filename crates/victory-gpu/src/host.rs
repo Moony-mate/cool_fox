@@ -640,6 +640,7 @@ fn emergency_reclaim() {
     {
         return;
     }
+    crate::shadow::let_go_idle_nonblocking();
     bury_now(FINISHED.load(Ordering::Acquire));
     trim_spare_chunks();
     send::trim_spare();
@@ -650,7 +651,11 @@ fn emergency_reclaim() {
 }
 
 fn bury_now(finished: u64) {
-    let lag = if crate::residency::critical_commit() { 0 } else { bury_lag() };
+    let lag = if crate::residency::critical_commit() || crate::residency::critical_pressure() {
+        0
+    } else {
+        bury_lag()
+    };
     let finished = finished.saturating_sub(lag);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -11048,6 +11053,21 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if size >= 256 << 10 || crate::residency::limited_host_ram() {
+            static LAST_REFRESH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = coarse_ms();
+            let last = LAST_REFRESH_MS.load(Ordering::Relaxed);
+            if now >= last + 500
+                && LAST_REFRESH_MS
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                crate::residency::refresh();
+            }
+            if crate::residency::critical_commit() || crate::residency::critical_pressure() {
+                emergency_reclaim();
+            }
+        }
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

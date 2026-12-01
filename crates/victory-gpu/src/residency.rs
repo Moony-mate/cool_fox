@@ -184,6 +184,7 @@ fn next_critical_for(
 fn next_shared_pressure(
     was_pressured: bool,
     was_critical: bool,
+    limited: bool,
     shared_budget: u64,
     shared_used: u64,
 ) -> (bool, bool) {
@@ -191,24 +192,33 @@ fn next_shared_pressure(
         return (false, false);
     }
     let pct = (u128::from(shared_used) * 100 / u128::from(shared_budget)) as u64;
-    let critical = if was_critical { pct >= 82 } else { pct >= 88 };
-    let pressured = critical || if was_pressured { pct >= 72 } else { pct >= 80 };
+    let (crit_hi, crit_lo, press_hi, press_lo) = if limited {
+        // On 16 GB hosts, WDDM shared budget is ~8 GiB while non-shared base
+        // commit reaches ~9 GiB, so 80-88% shared would hit 15+ GiB commit.
+        (40, 34, 32, 26)
+    } else {
+        (88, 82, 80, 72)
+    };
+    let critical = if was_critical { pct >= crit_lo } else { pct >= crit_hi };
+    let pressured = critical || if was_pressured { pct >= press_lo } else { pct >= press_hi };
     (pressured, critical)
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    let limited = limited_host_ram();
     if let Some([_, _, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
         let was_sp = SHARED_PRESSURED.load(Ordering::Relaxed);
         let was_sc = SHARED_CRITICAL.load(Ordering::Relaxed);
-        let (sp, sc) = next_shared_pressure(was_sp, was_sc, shared_budget, shared_used);
+        let (sp, sc) = next_shared_pressure(was_sp, was_sc, limited, shared_budget, shared_used);
         SHARED_PRESSURED.store(sp, Ordering::Relaxed);
         SHARED_CRITICAL.store(sc, Ordering::Relaxed);
         if sc && !was_sc {
             tracing::warn!(
                 shared_mb = shared_used >> 20,
                 shared_budget_mb = shared_budget >> 20,
-                "WDDM shared GPU memory critical (>=88%): trimming pools and flushing retired buffers"
+                limited_ram = limited,
+                "WDDM shared GPU memory critical: trimming pools and flushing retired buffers"
             );
         }
     }
@@ -224,7 +234,6 @@ pub(crate) fn refresh() {
     if private_bytes > 0 {
         PRIVATE_BYTES.store(private_bytes, Ordering::Relaxed);
     }
-    let limited = limited_host_ram();
     let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure_for(was, limited, physical, commit, working_set, private_bytes);
     let was_critical = CRITICAL_PRESSURE.load(Ordering::Relaxed);
@@ -434,14 +443,23 @@ mod tests {
     }
 
     #[test]
-    fn shared_gpu_memory_pressure_uses_80_and_88_percent_with_hysteresis() {
-        assert_eq!(next_shared_pressure(false, false, 0, 100), (false, false));
-        assert_eq!(next_shared_pressure(false, false, 100, 79), (false, false));
-        assert_eq!(next_shared_pressure(false, false, 100, 80), (true, false));
-        assert_eq!(next_shared_pressure(true, false, 100, 72), (true, false));
-        assert_eq!(next_shared_pressure(true, false, 100, 71), (false, false));
-        assert_eq!(next_shared_pressure(false, false, 100, 88), (true, true));
-        assert_eq!(next_shared_pressure(true, true, 100, 82), (true, true));
-        assert_eq!(next_shared_pressure(true, true, 100, 81), (true, false));
+    fn shared_gpu_memory_pressure_uses_tier_thresholds_with_hysteresis() {
+        assert_eq!(next_shared_pressure(false, false, false, 0, 100), (false, false));
+        assert_eq!(next_shared_pressure(false, false, false, 100, 79), (false, false));
+        assert_eq!(next_shared_pressure(false, false, false, 100, 80), (true, false));
+        assert_eq!(next_shared_pressure(true, false, false, 100, 72), (true, false));
+        assert_eq!(next_shared_pressure(true, false, false, 100, 71), (false, false));
+        assert_eq!(next_shared_pressure(false, false, false, 100, 88), (true, true));
+        assert_eq!(next_shared_pressure(true, true, false, 100, 82), (true, true));
+        assert_eq!(next_shared_pressure(true, true, false, 100, 81), (true, false));
+
+        // 16 GB limited-RAM hosts trigger shared pressure earlier (32% / 40%).
+        assert_eq!(next_shared_pressure(false, false, true, 100, 31), (false, false));
+        assert_eq!(next_shared_pressure(false, false, true, 100, 32), (true, false));
+        assert_eq!(next_shared_pressure(true, false, true, 100, 26), (true, false));
+        assert_eq!(next_shared_pressure(true, false, true, 100, 25), (false, false));
+        assert_eq!(next_shared_pressure(false, false, true, 100, 40), (true, true));
+        assert_eq!(next_shared_pressure(true, true, true, 100, 34), (true, true));
+        assert_eq!(next_shared_pressure(true, true, true, 100, 33), (true, false));
     }
 }
