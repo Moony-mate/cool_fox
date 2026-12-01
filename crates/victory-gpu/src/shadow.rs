@@ -443,6 +443,10 @@ pub(crate) fn card_bytes() -> (u64, u64) {
     (live_span_bytes(), CARD_BYTES[1].load(Ordering::Relaxed))
 }
 
+pub(crate) fn card_before_bytes() -> u64 {
+    CARD_BYTES[1].load(Ordering::Relaxed)
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
@@ -1412,8 +1416,48 @@ mod relay_tests {
     }
 }
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Snapshot memory kept for reuse (already touched, so no page faults),
+/// tagged with the `coarse_ms` timestamp when it entered the pool.
+static POOL: Mutex<Vec<(Vec<u8>, u64)>> = Mutex::new(Vec::new());
+
+/// Drops discarded large snapshot buffers off the relay/submit hot paths so
+/// kernel `VirtualFree` TLB shootdowns never stall `stat::DONE`.
+fn drop_snapshots_async(gone: Vec<Vec<u8>>) {
+    if gone.is_empty() {
+        return;
+    }
+    let total_cap: usize = gone.iter().map(Vec::capacity).sum();
+    if total_cap < (256 << 10) {
+        drop(gone);
+        return;
+    }
+    static DROP_QUEUE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    static DROP_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+    static REAPER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let started = *REAPER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory-snap-reaper".into())
+            .spawn(|| {
+                loop {
+                    let batch = {
+                        let mut q = DROP_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = DROP_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        std::mem::take(&mut *q)
+                    };
+                    drop(batch);
+                }
+            })
+            .is_ok()
+    });
+    if !started {
+        drop(gone);
+        return;
+    }
+    DROP_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).extend(gone);
+    DROP_WAKE.notify_one();
+}
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
@@ -1425,11 +1469,11 @@ fn pooled(n: usize) -> Vec<u8> {
     let fit = pool
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
+        .filter(|(_, (v, _))| v.capacity() >= n && v.capacity() <= most)
+        .min_by_key(|(_, (v, _))| v.capacity())
         .map(|(i, _)| i);
     let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
+        Some(i) => pool.swap_remove(i).0,
         None => Vec::with_capacity(n),
     };
     v.clear();
@@ -1450,53 +1494,70 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
+/// Rolling active reuse budget `(max_total, max_single)` for snapshot buffers.
+/// Active frames allocate ~250 MB/frame of snapshots across 1-64 MiB buffers;
+/// dropping `max_total` or `max_single` to 0 forces every frame to `VirtualAlloc`
+/// + `VirtualFree` 250 MB/frame (`stat::DONE` 164-371 ms) without saving peak commit.
 fn snapshot_pool_limits(limited_ram: bool, pressured: bool, critical: bool) -> (usize, usize) {
     if critical {
-        (0, 0)
+        (160 << 20, 64 << 20)
     } else if pressured {
-        (16 << 20, 4 << 20)
+        (192 << 20, 64 << 20)
     } else if limited_ram {
-        (128 << 20, 4 << 20)
+        (256 << 20, 64 << 20)
     } else {
         (512 << 20, usize::MAX)
     }
 }
 
 fn trim_snapshot_pool_locked(
-    pool: &mut Vec<Vec<u8>>,
+    pool: &mut Vec<(Vec<u8>, u64)>,
     max_total: usize,
     max_single: usize,
     max_count: usize,
+    stale_before_ms: Option<u64>,
 ) -> Vec<Vec<u8>> {
     if max_total == 0 || max_single == 0 || max_count == 0 {
-        return std::mem::take(pool);
+        return std::mem::take(pool).into_iter().map(|(v, _)| v).collect();
     }
     let mut gone = Vec::new();
     let mut i = 0;
     while i < pool.len() {
-        if pool[i].capacity() > max_single {
-            gone.push(pool.swap_remove(i));
+        let oversized = pool[i].0.capacity() > max_single;
+        let expired = stale_before_ms.is_some_and(|cutoff| pool[i].1 <= cutoff);
+        if oversized || expired {
+            gone.push(pool.swap_remove(i).0);
         } else {
             i += 1;
         }
     }
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    pool.sort_by_key(|(v, ts)| (std::cmp::Reverse(*ts), std::cmp::Reverse(v.capacity())));
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(max_count) {
+    for (v, _) in pool.iter().take(max_count) {
         total = total.saturating_add(v.capacity());
         if kept > 0 && total > max_total {
             break;
         }
         kept += 1;
     }
-    gone.extend(pool.split_off(kept));
+    gone.extend(pool.split_off(kept).into_iter().map(|(v, _)| v));
     gone
 }
 
-/// Drops retained idle snapshot buffers according to host RAM pressure.
+/// Drops idle or excess retained snapshot buffers according to host RAM pressure.
+/// Actively recycled buffers within the idle window stay pooled to prevent
+/// per-frame `VirtualAlloc`/`VirtualFree` stalls.
 pub(crate) fn trim_snapshots(pressured: bool, critical: bool) {
     let (max_total, max_single) = snapshot_pool_limits(crate::residency::limited_host_ram(), pressured, critical);
     let max_count = snapshots_kept();
+    let idle_ms = if critical {
+        2_000
+    } else if pressured {
+        5_000
+    } else {
+        10_000
+    };
+    let cutoff = crate::host::coarse_ms().saturating_sub(idle_ms);
     let gone = {
         let Ok(mut pool) = (if critical {
             Ok(POOL.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1505,13 +1566,22 @@ pub(crate) fn trim_snapshots(pressured: bool, critical: bool) {
         }) else {
             return;
         };
-        trim_snapshot_pool_locked(&mut pool, max_total, max_single, max_count)
+        trim_snapshot_pool_locked(&mut pool, max_total, max_single, max_count, Some(cutoff))
+    };
+    drop_snapshots_async(gone);
+}
+
+/// Synchronously empties the snapshot buffer pool on hard `E_OUTOFMEMORY`.
+pub(crate) fn clear_snapshot_pool() {
+    let gone: Vec<Vec<u8>> = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool).into_iter().map(|(v, _)| v).collect()
     };
     drop(gone);
 }
 
 /// Returns a snapshot buffer to the pool: bounded by [`snapshots_kept`], total
-/// pool budget, and per-buffer capacity limits on `<= 32 GiB` or pressured hosts.
+/// pool budget, and per-buffer capacity limits, dropping overflow off-thread.
 fn give_back(v: Vec<u8>) {
     let (max_total, max_single) = snapshot_pool_limits(
         crate::residency::limited_host_ram(),
@@ -1519,17 +1589,17 @@ fn give_back(v: Vec<u8>) {
         crate::residency::critical_pressure(),
     );
     if max_total == 0 || v.capacity() > max_single {
-        drop(v);
+        drop_snapshots_async(vec![v]);
         return;
     }
     let max_count = snapshots_kept();
+    let now = crate::host::coarse_ms();
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.push(v);
-        trim_snapshot_pool_locked(&mut pool, max_total, max_single, max_count)
+        pool.push((v, now));
+        trim_snapshot_pool_locked(&mut pool, max_total, max_single, max_count, None)
     };
-    // (Given back to the kernel without the lock: milliseconds.)
-    drop(gone);
+    drop_snapshots_async(gone);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -3039,27 +3109,28 @@ fn window_idle_ms() -> Option<u64> {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let idle_ms = crate::texture::idle_ms(
+        window_idle_ms(),
+        crate::host::ram_idle_ms(crate::host::available_physical_ram()),
+    );
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let idle: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
-        let idle_ms = crate::texture::idle_ms(
-            window_idle_ms(),
-            crate::host::ram_idle_ms(crate::host::available_physical_ram()),
-        );
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -3074,6 +3145,67 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    // Sweep idle `EXACT` view copies without waiting for map length >= MANY.
+    let exact_idle_ms = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_TRIM").is_some_and(|v| v == "1")) {
+            idle_ms.min(if crate::residency::pressured() { 10_000 } else { 60_000 })
+        } else {
+            idle_ms
+        }
+    };
+    let exact_gone: Vec<Arc<Shadow>> = {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, map) = &mut *guard;
+        if map.is_empty() {
+            Vec::new()
+        } else {
+            let idle: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, (s, _))| {
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), exact_idle_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            idle.into_iter().filter_map(|key| map.remove(&key).map(|(s, _)| s)).collect()
+        }
+    };
+    for shadow in exact_gone {
+        crate::host::retire(shadow);
+    }
+}
+
+/// Non-blocking host telemetry breakdown getters (used in release memory logs).
+pub(crate) fn live_bytes() -> u64 {
+    LIVE[1].load(Ordering::Relaxed)
+}
+
+pub(crate) fn loose_bytes() -> u64 {
+    let Ok(loose) = LOOSE.try_read() else {
+        return 0;
+    };
+    let mut seen = std::collections::HashSet::new();
+    loose
+        .values()
+        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+        .map(|s| s.len)
+        .sum()
+}
+
+pub(crate) fn exact_bytes() -> u64 {
+    let Ok(guard) = EXACT.try_lock() else {
+        return 0;
+    };
+    guard.1.values().map(|(s, _)| s.len).sum()
+}
+
+pub(crate) fn snapshot_pool_bytes() -> u64 {
+    let Ok(pool) = POOL.try_lock() else {
+        return 0;
+    };
+    pool.iter().map(|(v, _)| v.capacity() as u64).sum()
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3094,7 +3226,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.len() as u64, pool.iter().map(|(v, _)| v.capacity() as u64).sum::<u64>())
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -3626,36 +3758,39 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if relay() {
-            let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-            pending.retain(|r| free.binary_search(r).is_err());
-        } else {
-            pending.retain(|r| !ranges.contains(r));
-        }
-        if !pending.is_empty() || self.card.is_some() {
-            return;
-        }
-        if keeps() {
-            // Kept for the next submission, if it is worth it (a megabyte
-            // or more) and there is room.
-            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            if !kept.1 && self.len >= 1 << 20 {
-                if KEPT_BYTES.fetch_add(self.len, Ordering::Relaxed) + self.len <= kept_most() {
-                    kept.1 = true;
-                } else {
-                    KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
-                }
+        let reclaimed = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if relay() {
+                let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
+                pending.retain(|r| free.binary_search(r).is_err());
+            } else {
+                pending.retain(|r| !ranges.contains(r));
             }
-            if kept.1 {
+            if !pending.is_empty() || self.card.is_some() {
                 return;
             }
-            // Given back: nothing of it is current next time. (The lock
-            // on the pieces ends here: `copy_back` takes it while it holds
-            // the snapshot's.)
-            kept.0.clear();
-        }
-        if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if keeps() {
+                // Kept for the next submission, if it is worth it (a megabyte
+                // or more) and there is room.
+                let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                if !kept.1 && self.len >= 1 << 20 {
+                    if KEPT_BYTES.fetch_add(self.len, Ordering::Relaxed) + self.len <= kept_most() {
+                        kept.1 = true;
+                    } else {
+                        KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+                    }
+                }
+                if kept.1 {
+                    return;
+                }
+                // Given back: nothing of it is current next time. (The lock
+                // on the pieces ends here: `copy_back` takes it while it holds
+                // the snapshot's.)
+                kept.0.clear();
+            }
+            self.before.lock().unwrap_or_else(|e| e.into_inner()).take()
+        };
+        if let Some(bytes) = reclaimed {
             give_back(bytes);
         }
     }
@@ -5333,8 +5468,19 @@ fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        grid_for(kb, crate::residency::limited_host_ram())
     })
+}
+
+/// The window grid in bytes for a setting in KiB and host RAM class:
+/// defaults to 1 MiB on `<= 32 GiB` hosts when `VICTORY_WINDOW_KB` is unset,
+/// and 4 MiB otherwise.
+fn grid_for(kb: Option<u64>, limited_ram: bool) -> u64 {
+    match kb {
+        Some(kb) => grid(Some(kb)),
+        None if limited_ram => 1 << 20,
+        None => WINDOW,
+    }
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
@@ -5679,10 +5825,11 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
+    // Copies kept before the idle ones are looked for, and the askings an
+    // idle one stays for.
+    let limited_or_pressured = crate::residency::limited_host_ram() || crate::residency::pressured();
+    let many: usize = if limited_or_pressured { 64 } else { 256 };
+    let lately: u64 = if limited_or_pressured { 128 } else { 512 };
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
@@ -5698,11 +5845,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
+    if map.len() >= many {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + lately > now
         });
     }
     // A view's alignment copy is read and written just as a title buffer
@@ -5993,6 +6140,9 @@ mod window_tests {
     #[test]
     fn the_grid_is_a_power_of_two_or_the_default() {
         assert_eq!(grid(None), WINDOW);
+        assert_eq!(super::grid_for(None, false), WINDOW);
+        assert_eq!(super::grid_for(None, true), 1 << 20);
+        assert_eq!(super::grid_for(Some(4096), true), WINDOW);
         assert_eq!(grid(Some(4096)), WINDOW);
         assert_eq!(grid(Some(1024)), 1 << 20);
         assert_eq!(grid(Some(256)), 256 << 10);
@@ -6094,23 +6244,24 @@ mod snapshot_pool_tests {
     use super::{snapshot_pool_limits, trim_snapshot_pool_locked};
 
     #[test]
-    fn snapshot_pool_limits_and_trim_drop_oversized_and_critical_buffers() {
-        assert_eq!(snapshot_pool_limits(true, false, false), (128 << 20, 4 << 20));
-        assert_eq!(snapshot_pool_limits(true, true, false), (16 << 20, 4 << 20));
-        assert_eq!(snapshot_pool_limits(true, true, true), (0, 0));
+    fn snapshot_pool_limits_keep_active_reuse_and_trim_drops_oversized_and_stale_buffers() {
+        assert_eq!(snapshot_pool_limits(true, false, false), (256 << 20, 64 << 20));
+        assert_eq!(snapshot_pool_limits(true, true, false), (192 << 20, 64 << 20));
+        assert_eq!(snapshot_pool_limits(true, true, true), (160 << 20, 64 << 20));
         assert_eq!(snapshot_pool_limits(false, false, false), (512 << 20, usize::MAX));
 
         let mut pool = vec![
-            Vec::<u8>::with_capacity(8 << 20),
-            Vec::<u8>::with_capacity(3 << 20),
-            Vec::<u8>::with_capacity(2 << 20),
+            (Vec::<u8>::with_capacity(80 << 20), 10_000),
+            (Vec::<u8>::with_capacity(3 << 20), 1_000),
+            (Vec::<u8>::with_capacity(2 << 20), 10_000),
         ];
-        let gone = trim_snapshot_pool_locked(&mut pool, 4 << 20, 4 << 20, 10);
+        // Drops oversized (>64 MiB) and stale (<=2_000 ms), keeps recent <=64 MiB.
+        let gone = trim_snapshot_pool_locked(&mut pool, 64 << 20, 64 << 20, 10, Some(2_000));
         assert_eq!(gone.len(), 2);
         assert_eq!(pool.len(), 1);
-        assert!(pool[0].capacity() <= 4 << 20);
+        assert!(pool[0].0.capacity() <= 64 << 20);
 
-        let all_gone = trim_snapshot_pool_locked(&mut pool, 0, 0, 10);
+        let all_gone = trim_snapshot_pool_locked(&mut pool, 0, 0, 10, None);
         assert_eq!(all_gone.len(), 1);
         assert!(pool.is_empty());
     }

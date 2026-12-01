@@ -17,7 +17,8 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict, deque
 import ctypes
-from dataclasses import dataclass, field
+from ctypes import wintypes
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -145,6 +146,9 @@ VRAM_KIND_RE = re.compile(
 HOST_PRESSURE_RE = re.compile(
     r"host memory pressure:.*physical_free_mib=(\d+)\s+available_commit_mib=(\d+)"
 )
+PROCESS_MEM_LOG_RE = re.compile(
+    r"process_ws_mib=(\d+)\s+process_private_mib=(\d+)\s+physical_free_mib=(\d+)\s+available_commit_mib=(\d+)"
+)
 OOM_OR_REMOVED_RE = re.compile(
     r"no upload buffer|no shared buffer|no host texture|no host list|"
     r"device removed|0x887A0005|0x8007000E",
@@ -153,11 +157,45 @@ OOM_OR_REMOVED_RE = re.compile(
 
 
 @dataclass
+class SystemSample:
+    timestamp_utc: str
+    elapsed_s: float = 0.0
+    ram_used_gb: float = 0.0
+    ram_total_gb: float = 0.0
+    commit_used_gb: float = 0.0
+    commit_limit_gb: float = 0.0
+    victory_ws_mb: float = 0.0
+    victory_private_mb: float = 0.0
+    c_busy_pct: float = 0.0
+    c_read_mbs: float = 0.0
+    c_write_mbs: float = 0.0
+    f_busy_pct: float = 0.0
+    f_read_mbs: float = 0.0
+    f_write_mbs: float = 0.0
+    cpu_pct: float = 0.0
+
+
+@dataclass
 class UserTag:
     timestamp_utc: str
     key_name: str
     tag: str
     elapsed_s: float = 0.0
+    system: Optional[Dict[str, Any]] = None
+
+
+def format_system_snapshot(snap: Optional[Dict[str, Any]]) -> str:
+    """Format a live system telemetry dictionary for compact Markdown table cells."""
+    if not snap:
+        return "N/A (offline / no live telemetry)"
+    return (
+        f"RAM `{snap.get('ram_used_gb', 0.0):.1f}/{snap.get('ram_total_gb', 0.0):.1f} GB`; "
+        f"Commit `{snap.get('commit_used_gb', 0.0):.1f}/{snap.get('commit_limit_gb', 0.0):.1f} GB`; "
+        f"Victory Priv `{snap.get('victory_private_mb', 0.0):.0f} MB` / WS `{snap.get('victory_ws_mb', 0.0):.0f} MB`; "
+        f"C: `{snap.get('c_busy_pct', 0.0):.0f}%` (R `{snap.get('c_read_mbs', 0.0):.1f}` / W `{snap.get('c_write_mbs', 0.0):.1f}` MB/s); "
+        f"F: `{snap.get('f_busy_pct', 0.0):.0f}%` (R `{snap.get('f_read_mbs', 0.0):.1f}` / W `{snap.get('f_write_mbs', 0.0):.1f}` MB/s); "
+        f"CPU `{snap.get('cpu_pct', 0.0):.0f}%`"
+    )
 
 
 @dataclass
@@ -210,13 +248,348 @@ class BucketStats:
     oom_events: int = 0
     device_removed_events: int = 0
     user_tags: List[UserTag] = field(default_factory=list)
+    sys_samples: List[SystemSample] = field(default_factory=list)
+    log_ws_mib: List[int] = field(default_factory=list)
+    log_priv_mib: List[int] = field(default_factory=list)
+    log_phys_free_mib: List[int] = field(default_factory=list)
+    log_commit_avail_mib: List[int] = field(default_factory=list)
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", wintypes.DWORD),
+        ("dwMemoryLoad", wintypes.DWORD),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+class _PERFORMANCE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("CommitTotal", ctypes.c_size_t),
+        ("CommitLimit", ctypes.c_size_t),
+        ("CommitPeak", ctypes.c_size_t),
+        ("PhysicalTotal", ctypes.c_size_t),
+        ("PhysicalAvailable", ctypes.c_size_t),
+        ("SystemCache", ctypes.c_size_t),
+        ("KernelTotal", ctypes.c_size_t),
+        ("KernelPaged", ctypes.c_size_t),
+        ("KernelNonpaged", ctypes.c_size_t),
+        ("PageSize", ctypes.c_size_t),
+        ("HandleCount", wintypes.DWORD),
+        ("ProcessCount", wintypes.DWORD),
+        ("ThreadCount", wintypes.DWORD),
+    ]
+
+
+class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+class _PDH_FMT_COUNTERVALUE_UNION(ctypes.Union):
+    _fields_ = [
+        ("longValue", ctypes.c_long),
+        ("doubleValue", ctypes.c_double),
+        ("largeValue", ctypes.c_int64),
+        ("AnsiStringValue", ctypes.c_char_p),
+        ("WideStringValue", ctypes.c_wchar_p),
+    ]
+
+
+class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+    _fields_ = [
+        ("CStatus", wintypes.DWORD),
+        ("union", _PDH_FMT_COUNTERVALUE_UNION),
+    ]
+
+
+class SystemTelemetrySampler:
+    """Zero-dependency Win32 PDH + Memory + Process sampler (1 Hz background + instant capture)."""
+
+    _PDH_FMT_DOUBLE = 0x00000200
+    _TH32CS_SNAPPROCESS = 0x00000002
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _PROCESS_VM_READ = 0x0010
+    _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+    def __init__(self, start_utc: datetime, target_process: str = "victory.exe") -> None:
+        self.start_utc = start_utc
+        self.target_process = target_process.lower()
+        self.samples: List[SystemSample] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._victory_pid: Optional[int] = None
+        self._last_pid_scan = 0.0
+        self._last_pdh_collect = 0.0
+        self._last_pdh_vals: Dict[str, float] = {
+            "cpu": 0.0,
+            "c_busy": 0.0,
+            "c_r": 0.0,
+            "c_w": 0.0,
+            "f_busy": 0.0,
+            "f_r": 0.0,
+            "f_w": 0.0,
+        }
+        self._pdh_query: Optional[wintypes.HANDLE] = None
+        self._pdh_counters: Dict[str, wintypes.HANDLE] = {}
+        self._init_win32()
+
+    def _init_win32(self) -> None:
+        if sys.platform != "win32":
+            return
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        self._pdh = ctypes.WinDLL("pdh", use_last_error=True)
+
+        self._k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+        self._k32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+        self._psapi.GetPerformanceInfo.argtypes = [
+            ctypes.POINTER(_PERFORMANCE_INFORMATION),
+            wintypes.DWORD,
+        ]
+        self._psapi.GetPerformanceInfo.restype = wintypes.BOOL
+        self._k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        self._k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        self._k32.Process32FirstW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_PROCESSENTRY32W),
+        ]
+        self._k32.Process32FirstW.restype = wintypes.BOOL
+        self._k32.Process32NextW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_PROCESSENTRY32W),
+        ]
+        self._k32.Process32NextW.restype = wintypes.BOOL
+        self._k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self._k32.OpenProcess.restype = wintypes.HANDLE
+        self._k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._k32.CloseHandle.restype = wintypes.BOOL
+        self._psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_PROCESS_MEMORY_COUNTERS_EX),
+            wintypes.DWORD,
+        ]
+        self._psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+        self._pdh.PdhOpenQueryW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.c_size_t,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self._pdh.PdhOpenQueryW.restype = wintypes.LONG
+        self._pdh.PdhAddEnglishCounterW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPCWSTR,
+            ctypes.c_size_t,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self._pdh.PdhAddEnglishCounterW.restype = wintypes.LONG
+        self._pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+        self._pdh.PdhCollectQueryData.restype = wintypes.LONG
+        self._pdh.PdhGetFormattedCounterValue.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(_PDH_FMT_COUNTERVALUE),
+        ]
+        self._pdh.PdhGetFormattedCounterValue.restype = wintypes.LONG
+        self._pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
+        self._pdh.PdhCloseQuery.restype = wintypes.LONG
+
+        q = wintypes.HANDLE()
+        if self._pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) == 0:
+            self._pdh_query = q
+            counter_paths = {
+                "cpu": r"\Processor(_Total)\% Processor Time",
+                "c_busy": r"\LogicalDisk(C:)\% Disk Time",
+                "c_r": r"\LogicalDisk(C:)\Disk Read Bytes/sec",
+                "c_w": r"\LogicalDisk(C:)\Disk Write Bytes/sec",
+                "f_busy": r"\LogicalDisk(F:)\% Disk Time",
+                "f_r": r"\LogicalDisk(F:)\Disk Read Bytes/sec",
+                "f_w": r"\LogicalDisk(F:)\Disk Write Bytes/sec",
+            }
+            for key, path in counter_paths.items():
+                ch = wintypes.HANDLE()
+                if self._pdh.PdhAddEnglishCounterW(q, path, 0, ctypes.byref(ch)) == 0:
+                    self._pdh_counters[key] = ch
+            self._pdh.PdhCollectQueryData(q)
+            self._last_pdh_collect = time.monotonic()
+
+    def _find_target_pid(self) -> Optional[int]:
+        snap = self._k32.CreateToolhelp32Snapshot(self._TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == self._INVALID_HANDLE_VALUE:
+            return None
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = self._k32.Process32FirstW(snap, ctypes.byref(entry))
+            matches: List[int] = []
+            while ok:
+                if entry.szExeFile.lower() == self.target_process:
+                    matches.append(int(entry.th32ProcessID))
+                ok = self._k32.Process32NextW(snap, ctypes.byref(entry))
+            return matches[-1] if matches else None
+        finally:
+            self._k32.CloseHandle(snap)
+
+    def _read_victory_memory_mb(self) -> Tuple[float, float]:
+        now_mono = time.monotonic()
+        if self._victory_pid is None and (now_mono - self._last_pid_scan) >= 1.5:
+            self._last_pid_scan = now_mono
+            self._victory_pid = self._find_target_pid()
+        if self._victory_pid is None:
+            return (0.0, 0.0)
+        handle = self._k32.OpenProcess(
+            self._PROCESS_QUERY_LIMITED_INFORMATION | self._PROCESS_VM_READ,
+            False,
+            self._victory_pid,
+        )
+        if not handle:
+            self._victory_pid = None
+            return (0.0, 0.0)
+        try:
+            pmc = _PROCESS_MEMORY_COUNTERS_EX()
+            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS_EX)
+            if not self._psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                self._victory_pid = None
+                return (0.0, 0.0)
+            mib = float(1024 * 1024)
+            return (pmc.WorkingSetSize / mib, pmc.PrivateUsage / mib)
+        finally:
+            self._k32.CloseHandle(handle)
+
+    def capture_sample(self, record: bool = False) -> Optional[SystemSample]:
+        if sys.platform != "win32":
+            return None
+        with self._lock:
+            now = datetime.now(timezone.utc)
+            elapsed = max(0.0, (now - self.start_utc).total_seconds())
+            gib = float(1024**3)
+            mib = float(1024**2)
+
+            ms = _MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            ram_used_gb = 0.0
+            ram_total_gb = 0.0
+            if self._k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                ram_total_gb = ms.ullTotalPhys / gib
+                ram_used_gb = max(0, ms.ullTotalPhys - ms.ullAvailPhys) / gib
+
+            pi = _PERFORMANCE_INFORMATION()
+            pi.cb = ctypes.sizeof(_PERFORMANCE_INFORMATION)
+            commit_used_gb = 0.0
+            commit_limit_gb = 0.0
+            if self._psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
+                page_size = float(pi.PageSize or 4096)
+                commit_used_gb = (pi.CommitTotal * page_size) / gib
+                commit_limit_gb = (pi.CommitLimit * page_size) / gib
+
+            victory_ws_mb, victory_priv_mb = self._read_victory_memory_mb()
+
+            now_mono = time.monotonic()
+            if self._pdh_query is not None and (now_mono - self._last_pdh_collect) >= 0.12:
+                if self._pdh.PdhCollectQueryData(self._pdh_query) == 0:
+                    self._last_pdh_collect = now_mono
+                    for key, ch in self._pdh_counters.items():
+                        val = _PDH_FMT_COUNTERVALUE()
+                        if (
+                            self._pdh.PdhGetFormattedCounterValue(
+                                ch, self._PDH_FMT_DOUBLE, None, ctypes.byref(val)
+                            )
+                            == 0
+                        ):
+                            raw = float(val.union.doubleValue)
+                            if key in ("cpu", "c_busy", "f_busy"):
+                                self._last_pdh_vals[key] = max(0.0, min(100.0, raw))
+                            else:
+                                self._last_pdh_vals[key] = max(0.0, raw / mib)
+
+            sample = SystemSample(
+                timestamp_utc=now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                elapsed_s=elapsed,
+                ram_used_gb=round(ram_used_gb, 2),
+                ram_total_gb=round(ram_total_gb, 2),
+                commit_used_gb=round(commit_used_gb, 2),
+                commit_limit_gb=round(commit_limit_gb, 2),
+                victory_ws_mb=round(victory_ws_mb, 1),
+                victory_private_mb=round(victory_priv_mb, 1),
+                c_busy_pct=round(self._last_pdh_vals["c_busy"], 1),
+                c_read_mbs=round(self._last_pdh_vals["c_r"], 2),
+                c_write_mbs=round(self._last_pdh_vals["c_w"], 2),
+                f_busy_pct=round(self._last_pdh_vals["f_busy"], 1),
+                f_read_mbs=round(self._last_pdh_vals["f_r"], 2),
+                f_write_mbs=round(self._last_pdh_vals["f_w"], 2),
+                cpu_pct=round(self._last_pdh_vals["cpu"], 1),
+            )
+            if record:
+                self.samples.append(sample)
+            return sample
+
+    def start(self) -> None:
+        if sys.platform != "win32":
+            return
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.capture_sample(record=True)
+            self._stop.wait(1.0)
+
+    def stop(self) -> List[SystemSample]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+        if sys.platform == "win32" and getattr(self, "_pdh_query", None) is not None:
+            self._pdh.PdhCloseQuery(self._pdh_query)
+            self._pdh_query = None
+        return self.samples
 
 
 class GlobalHotkeyListener:
     """Polls F9/F10/F11 globally using Win32 GetAsyncKeyState without extra packages."""
 
-    def __init__(self, start_utc: datetime) -> None:
+    def __init__(
+        self,
+        start_utc: datetime,
+        sampler: Optional[SystemTelemetrySampler] = None,
+    ) -> None:
         self.start_utc = start_utc
+        self.sampler = sampler
         self.tags: List[UserTag] = []
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -242,15 +615,27 @@ class GlobalHotkeyListener:
                     now = datetime.now(timezone.utc)
                     elapsed = max(0.0, (now - self.start_utc).total_seconds())
                     ts_str = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    sample = self.sampler.capture_sample(record=False) if self.sampler is not None else None
+                    snap = asdict(sample) if sample is not None else None
                     self.tags.append(
                         UserTag(
                             timestamp_utc=ts_str,
                             key_name=key_name,
                             tag=tag_label,
                             elapsed_s=elapsed,
+                            system=snap,
                         )
                     )
-                    print(f"\n[profiler] +{elapsed:6.1f}s ({key_name}) {tag_label}")
+                    if snap:
+                        print(
+                            f"\n[profiler] +{elapsed:6.1f}s ({key_name}) {tag_label} | "
+                            f"RAM {snap['ram_used_gb']:.1f}/{snap['ram_total_gb']:.1f}GB "
+                            f"Commit {snap['commit_used_gb']:.1f}/{snap['commit_limit_gb']:.1f}GB "
+                            f"Victory Priv={snap['victory_private_mb']:.0f}MB "
+                            f"C:{snap['c_busy_pct']:.0f}% F:{snap['f_busy_pct']:.0f}% CPU:{snap['cpu_pct']:.0f}%"
+                        )
+                    else:
+                        print(f"\n[profiler] +{elapsed:6.1f}s ({key_name}) {tag_label}")
                 self._prev_down[vk] = down
             time.sleep(0.025)
 
@@ -281,10 +666,12 @@ def find_newest_log(logs_dir: Path) -> Path:
 def analyze_log(
     log_path: Path,
     user_tags: Optional[List[UserTag]] = None,
+    sys_samples: Optional[List[SystemSample]] = None,
 ) -> Dict[str, object]:
     """Parse a VICTORY_LOG=info session log into 10-second timeline buckets and rankings."""
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     user_tags = user_tags or []
+    sys_samples = sys_samples or []
 
     session_start: Optional[datetime] = None
     session_end: Optional[datetime] = None
@@ -476,6 +863,13 @@ def analyze_log(
                 f"Host RAM pressure (free_phys={hpm.group(1)} MiB, avail_commit={hpm.group(2)} MiB)"
             )
 
+        pmem = PROCESS_MEM_LOG_RE.search(msg)
+        if pmem:
+            b.log_ws_mib.append(int(pmem.group(1)))
+            b.log_priv_mib.append(int(pmem.group(2)))
+            b.log_phys_free_mib.append(int(pmem.group(3)))
+            b.log_commit_avail_mib.append(int(pmem.group(4)))
+
         if OOM_OR_REMOVED_RE.search(msg):
             if "0x887A0005" in msg or "device removed" in msg.lower() or "suspended" in msg.lower():
                 b.device_removed_events += 1
@@ -505,12 +899,18 @@ def analyze_log(
                         shader_stall_ms[sh_hash] += dt_ms
                         shader_stall_hits[sh_hash] += 1
 
-    # Assign user tags into 10-second buckets
+    # Assign user tags and live system telemetry samples into 10-second buckets
     for tag in user_tags:
         tag_ts = rb.parse_iso_utc(tag.timestamp_utc)
         tag.elapsed_s = max(0.0, (tag_ts - session_start).total_seconds())
         b_idx = int(tag.elapsed_s // 10)
         get_bucket(b_idx).user_tags.append(tag)
+
+    for sample in sys_samples:
+        s_ts = rb.parse_iso_utc(sample.timestamp_utc)
+        sample.elapsed_s = max(0.0, (s_ts - session_start).total_seconds())
+        b_idx = int(sample.elapsed_s // 10)
+        get_bucket(b_idx).sys_samples.append(sample)
 
     return {
         "log_path": log_path,
@@ -529,6 +929,7 @@ def analyze_log(
         "tex_slot_meta": tex_slot_meta,
         "tex_total_reuploads_reported": tex_total_reuploads_reported,
         "user_tags": user_tags,
+        "sys_samples": sys_samples,
     }
 
 
@@ -583,6 +984,15 @@ def explain_bucket(b: BucketStats) -> List[str]:
         reasons.append(
             f"**Audio Glitch / Refusal:** {len(b.audio_warns)} audio warning(s) (`XAudio2` / `APU` / `DSP` refusal or slow decode) prevented voices or streams from playing cleanly."
         )
+    if b.sys_samples:
+        c_peaks = max(s.c_busy_pct for s in b.sys_samples)
+        if c_peaks >= 80.0:
+            c_avg = statistics.mean(s.c_busy_pct for s in b.sys_samples)
+            priv_peak = max(s.victory_private_mb for s in b.sys_samples)
+            commit_peak = max(s.commit_used_gb for s in b.sys_samples)
+            reasons.append(
+                f"**C: Pagefile/Swap Thrashing:** `C:` drive busy hit `{c_peaks:.0f}%` peak (`{c_avg:.0f}%` avg) while Windows commit reached `{commit_peak:.1f} GB` (`victory.exe` private `{priv_peak:.0f} MB`)."
+            )
     return reasons
 
 
@@ -605,6 +1015,7 @@ def generate_markdown_report(
     tex_slot_meta: Dict[int, Tuple[str, int, int, int]] = analysis["tex_slot_meta"]  # type: ignore[assignment]
     tex_total_reported: int = analysis["tex_total_reuploads_reported"]  # type: ignore[assignment]
     user_tags: List[UserTag] = analysis["user_tags"]  # type: ignore[assignment]
+    sys_samples: List[SystemSample] = analysis.get("sys_samples", [])  # type: ignore[assignment]
 
     duration_s = max(0.0, (end - start).total_seconds())
     all_fps = [v for b in buckets.values() for v in b.fps_samples]
@@ -652,6 +1063,22 @@ def generate_markdown_report(
     lines.append(f"| **Indexed Texture Re-uploads (`changed=`)** | `{total_reuploads}` total (`{len(tex_slot_reuploads)}` unique slots logged) |")
     lines.append(f"| **Audio Warnings / Refusals** | `{total_audio_warns}` |")
     lines.append(f"| **Host Commit OOM / Device Removed (`0x887A0005`)** | `{total_oom}` OOM / `{total_tdr}` Device-Removed errors |")
+    if sys_samples:
+        c_busy_vals = [s.c_busy_pct for s in sys_samples]
+        f_busy_vals = [s.f_busy_pct for s in sys_samples]
+        commit_vals = [s.commit_used_gb for s in sys_samples]
+        priv_vals = [s.victory_private_mb for s in sys_samples if s.victory_private_mb > 0]
+        ram_vals = [s.ram_used_gb for s in sys_samples]
+        lines.append(
+            f"| **Host RAM / Commit Peak (Live Sampler)** | RAM `{max(ram_vals):.1f}/{sys_samples[-1].ram_total_gb:.1f} GB` | Commit `{max(commit_vals):.1f}/{sys_samples[-1].commit_limit_gb:.1f} GB` |"
+        )
+        if priv_vals:
+            lines.append(
+                f"| **`victory.exe` Private Commit (Peak / Final)** | `{max(priv_vals):.0f} MB` / `{priv_vals[-1]:.0f} MB` |"
+            )
+        lines.append(
+            f"| **Disk Busy % Peak / Avg (`C:` Swap vs `F:` Game)** | `C:` `{max(c_busy_vals):.0f}%` / `{statistics.mean(c_busy_vals):.0f}%` | `F:` `{max(f_busy_vals):.0f}%` / `{statistics.mean(f_busy_vals):.0f}%` |"
+        )
     lines.append("")
 
     # Root-Cause Diagnosis Bullets
@@ -679,14 +1106,15 @@ def generate_markdown_report(
     if user_tags:
         lines.append("## 2. Live User-Tagged Glitches (`F9` / `F10` / `F11`)")
         lines.append("")
-        lines.append("| Elapsed | Timestamp (UTC) | Hotkey | Tag | Correlated Window Diagnosis |")
-        lines.append("| ---: | :--- | :--- | :--- | :--- |")
+        lines.append("| Elapsed | Timestamp (UTC) | Hotkey | Tag | System Snapshot (At Keypress) | Correlated Window Diagnosis |")
+        lines.append("| ---: | :--- | :--- | :--- | :--- | :--- |")
         for tag in user_tags:
             b_idx = int(tag.elapsed_s // 10)
             notes = explain_bucket(buckets[b_idx]) if b_idx in buckets else []
             summary_note = "; ".join(notes[:2]).replace("|", "/") if notes else "No explicit error logged in this 10s bucket."
+            snap_str = format_system_snapshot(tag.system).replace("|", "/")
             lines.append(
-                f"| `+{tag.elapsed_s:.1f}s` | `{tag.timestamp_utc}` | `{tag.key_name}` | `{tag.tag}` | {summary_note} |"
+                f"| `+{tag.elapsed_s:.1f}s` | `{tag.timestamp_utc}` | `{tag.key_name}` | `{tag.tag}` | {snap_str} | {summary_note} |"
             )
         lines.append("")
 
@@ -751,6 +1179,34 @@ def generate_markdown_report(
             )
         if b.host_pressure_events:
             lines.append(f"- **Memory Pressure:** {b.host_pressure_events[0]}")
+        if b.sys_samples:
+            c_peak = max(s.c_busy_pct for s in b.sys_samples)
+            c_avg = statistics.mean(s.c_busy_pct for s in b.sys_samples)
+            c_r = statistics.mean(s.c_read_mbs for s in b.sys_samples)
+            c_w = statistics.mean(s.c_write_mbs for s in b.sys_samples)
+            f_peak = max(s.f_busy_pct for s in b.sys_samples)
+            f_avg = statistics.mean(s.f_busy_pct for s in b.sys_samples)
+            commit_peak = max(s.commit_used_gb for s in b.sys_samples)
+            commit_avg = statistics.mean(s.commit_used_gb for s in b.sys_samples)
+            commit_lim = b.sys_samples[-1].commit_limit_gb
+            ram_peak = max(s.ram_used_gb for s in b.sys_samples)
+            ram_tot = b.sys_samples[-1].ram_total_gb
+            priv_samples = [s.victory_private_mb for s in b.sys_samples if s.victory_private_mb > 0]
+            ws_samples = [s.victory_ws_mb for s in b.sys_samples if s.victory_ws_mb > 0]
+            cpu_avg = statistics.mean(s.cpu_pct for s in b.sys_samples)
+            priv_str = (
+                f"`{max(priv_samples):.0f} MB` peak (`{statistics.mean(priv_samples):.0f} MB` avg)"
+                if priv_samples
+                else "n/a"
+            )
+            ws_str = f"`{statistics.mean(ws_samples):.0f} MB` avg" if ws_samples else "n/a"
+            lines.append(
+                f"- **System / Disk (`C:` Swap vs `F:` Game):** `C:` Busy `{c_peak:.0f}%` peak / `{c_avg:.0f}%` avg (R `{c_r:.1f}` / W `{c_w:.1f}` MB/s) | `F:` Busy `{f_peak:.0f}%` peak / `{f_avg:.0f}%` avg | Commit `{commit_peak:.1f}` peak / `{commit_avg:.1f} GB` avg (of `{commit_lim:.1f} GB`) | RAM `{ram_peak:.1f}/{ram_tot:.1f} GB` | Victory Priv {priv_str}, WS {ws_str} | CPU `{cpu_avg:.0f}%` avg"
+            )
+        elif b.log_priv_mib:
+            lines.append(
+                f"- **Victory Host Memory (Log):** Victory Priv `{max(b.log_priv_mib)} MiB` peak (`{statistics.mean(b.log_priv_mib):.0f} MiB` avg), WS `{max(b.log_ws_mib)} MiB` peak, Free Phys `{min(b.log_phys_free_mib)} MiB` min, Avail Commit `{min(b.log_commit_avail_mib)} MiB` min"
+            )
 
         explanations = explain_bucket(b)
         if explanations:
@@ -823,6 +1279,12 @@ def main() -> int:
         help="Optional JSON file of previously recorded user hotkey tags.",
     )
     parser.add_argument(
+        "--sys-file",
+        type=Path,
+        default=None,
+        help="Optional JSON file of 1 Hz system/disk telemetry samples for --analyze-only.",
+    )
+    parser.add_argument(
         "--duration",
         type=float,
         default=150.0,
@@ -865,6 +1327,16 @@ def main() -> int:
         raw = json.loads(args.tags_file.read_text(encoding="utf-8"))
         user_tags = [UserTag(**item) for item in raw]
 
+    sys_samples: List[SystemSample] = []
+    if args.sys_file is not None and args.sys_file.is_file():
+        raw_sys = json.loads(args.sys_file.read_text(encoding="utf-8"))
+        sys_samples = [SystemSample(**item) for item in raw_sys]
+    elif args.analyze_only and args.tags_file is not None:
+        sibling_sys = args.tags_file.with_name(args.tags_file.name.replace("tags-", "sys-"))
+        if sibling_sys != args.tags_file and sibling_sys.is_file():
+            raw_sys = json.loads(sibling_sys.read_text(encoding="utf-8"))
+            sys_samples = [SystemSample(**item) for item in raw_sys]
+
     if args.analyze_only:
         log_path = args.log if args.log is not None else find_newest_log(args.logs_dir)
         if not log_path.is_file():
@@ -873,7 +1345,9 @@ def main() -> int:
         print(f"[profiler] Analyzing log: {log_path}")
     else:
         start_utc = datetime.now(timezone.utc)
-        listener = GlobalHotkeyListener(start_utc)
+        sampler = SystemTelemetrySampler(start_utc)
+        sampler.start()
+        listener = GlobalHotkeyListener(start_utc, sampler=sampler)
         listener.start()
         try:
             log_path, _elapsed = rb.run_victory_session(
@@ -885,17 +1359,27 @@ def main() -> int:
             )
         finally:
             user_tags = listener.stop()
+            sys_samples = sampler.stop()
 
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         if user_tags:
-            tags_out = args.reports_dir / f"tags-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json"
+            tags_out = args.reports_dir / f"tags-{stamp}.json"
             tags_out.parent.mkdir(parents=True, exist_ok=True)
             tags_out.write_text(
-                json.dumps([t.__dict__ for t in user_tags], indent=2),
+                json.dumps([asdict(t) for t in user_tags], indent=2),
                 encoding="utf-8",
             )
             print(f"[profiler] Saved {len(user_tags)} hotkey tag(s) to {tags_out}")
+        if sys_samples:
+            sys_out = args.reports_dir / f"sys-{stamp}.json"
+            sys_out.parent.mkdir(parents=True, exist_ok=True)
+            sys_out.write_text(
+                json.dumps([asdict(s) for s in sys_samples], indent=2),
+                encoding="utf-8",
+            )
+            print(f"[profiler] Saved {len(sys_samples)} system telemetry sample(s) to {sys_out}")
 
-    analysis = analyze_log(log_path, user_tags=user_tags)
+    analysis = analyze_log(log_path, user_tags=user_tags, sys_samples=sys_samples)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     report_path = args.reports_dir / f"report-{stamp}.md"
     generate_markdown_report(analysis, report_path)

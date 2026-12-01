@@ -1,0 +1,48 @@
+[
+  {
+    "timestamp_utc": "2026-11-30T23:49:19.446293Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 123.316214,
+    "system": {
+      "timestamp_utc": "2026-11-30T23:49:19.446450Z",
+      "elapsed_s": 123.316371,
+      "ram_used_gb": 12.24,
+      "ram_total_gb": 15.92,
+      "commit_used_gb": 38.8,
+      "commit_limit_gb": 47.92,
+      "victory_ws_mb": 2164.6,
+      "victory_private_mb": 16171.5,
+      "c_busy_pct": 10.5,
+      "c_read_mbs": 33.54,
+      "c_write_mbs": 0.28,
+      "f_busy_pct": 0.0,
+      "f_read_mbs": 0.0,
+      "f_write_mbs": 0.0,
+      "cpu_pct": 21.3
+    }
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:49:20.129519Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 123.99944,
+    "system": {
+      "timestamp_utc": "2026-11-30T23:49:20.129579Z",
+      "elapsed_s": 123.9995,
+      "ram_used_gb": 12.25,
+      "ram_total_gb": 15.92,
+      "commit_used_gb": 38.84,
+      "commit_limit_gb": 47.92,
+      "victory_ws_mb": 2164.6,
+      "victory_private_mb": 16171.5,
+      "c_busy_pct": 8.7,
+      "c_read_mbs": 4.33,
+      "c_write_mbs": 0.97,
+      "f_busy_pct": 0.0,
+      "f_read_mbs": 0.0,
+      "f_write_mbs": 0.0,
+      "cpu_pct": 36.2
+    }
+  }
+]

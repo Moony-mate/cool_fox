@@ -1597,22 +1597,32 @@ fn streamed_mip_levels(r: &Resource) -> Option<u32> {
         .then_some(levels)
 }
 
-/// Minimum shorter-side dimension in texels eligible for [`drop_levels`] so
-/// character skin/face and UI textures (`512x512` / `1024x1024`) keep full
-/// detail while large (`>= 2048x2048`) world textures drop their top mip(s).
-const DROP_MIPS_MIN_SIDE: u64 = 2048;
+/// Minimum shorter-side dimension in texels eligible for [`drop_levels`] on
+/// compressed world/prop formats (`1024x1024` -> `512x512`).
+const DROP_MIPS_MIN_SIDE: u64 = 1024;
+/// Uncompressed, BC2/BC3 overlay, and BC5 normal-map formats stay full
+/// resolution below this threshold so character skin/face normals, decals, and
+/// UI remain sharp.
+const DROP_MIPS_LARGE_SIDE: u64 = 2048;
+
+/// Formats under [`DROP_MIPS_LARGE_SIDE`] whose top mip is preserved (uncompressed
+/// RGBA/BGRA UI & masks, BC2/BC3 decal/makeup overlays, and BC5 normal maps).
+const fn preserves_detail_under_2k(format: u32) -> bool {
+    format < 70 || matches!(format, 73..=78 | 82..=93) || format >= 100
+}
 
 /// How many of its largest levels the host copy of a texture described by
 /// `desc` leaves out (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; 0, the
 /// default, leaves out none). Each level left out divides the
 /// texture's bytes by about four. Only 2D non-array textures the
 /// title fills ([`fills`], excluding render targets, depth, and UAVs)
-/// with `sample_count == 1` and both sides at least [`DROP_MIPS_MIN_SIDE`]
-/// (2048 texels) whose sides the levels left out halve exactly
-/// into whole 4-texel blocks qualify: host level `m` is then title level `m + N`
-/// texel for texel. Shaders see the texture at half the size per level
-/// left out: views shift their levels ([`shift_levels`]), and copies
-/// between such a texture and another are skipped (`list.rs` `unlike`).
+/// with `sample_count == 1`, both sides at least [`DROP_MIPS_MIN_SIDE`]
+/// (1024 texels for BC1/BC4/BC6H/BC7 world/prop textures capped at 1 mip;
+/// 2048 texels for all other formats), whose sides the levels left out halve
+/// exactly into whole 4-texel blocks qualify: host level `m` is then title
+/// level `m + N` texel for texel. Shaders see the texture at half the size
+/// per level left out: views shift their levels ([`shift_levels`]), and
+/// copies between such a texture and another are skipped (`list.rs` `unlike`).
 #[cfg(windows)]
 fn drop_levels_for(desc: &ResourceDesc, configured: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
@@ -1625,12 +1635,23 @@ fn drop_levels_for(desc: &ResourceDesc, configured: u32) -> u32 {
     {
         return 0;
     }
-    let n = configured
+    let (w, h) = (desc.width, u64::from(desc.height));
+    let min_side = w.min(h);
+    if min_side < DROP_MIPS_MIN_SIDE {
+        return 0;
+    }
+    let sub_2k = min_side < DROP_MIPS_LARGE_SIDE;
+    if sub_2k && preserves_detail_under_2k(desc.format) {
+        return 0;
+    }
+    let mut n = configured
         .min(4)
         .min(u32::from(desc.mip_levels).saturating_sub(1));
-    let (w, h) = (desc.width, u64::from(desc.height));
+    if sub_2k {
+        n = n.min(1);
+    }
     let whole = |side: u64| side % (4 << n) == 0;
-    if n == 0 || w.min(h) < DROP_MIPS_MIN_SIDE || !whole(w) || !whole(h) {
+    if n == 0 || !whole(w) || !whole(h) {
         return 0;
     }
     n
@@ -2333,15 +2354,23 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let (mut unmade_wait, mut unmade_wait_bytes, mut skip_arc, mut skip_refs, mut skip_small) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let critical = crate::residency::critical_pressure();
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
+    let min_pinned_keep_bytes: u64 = if critical { 0 } else { 32 * 1024 };
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0
+                && fills(&r.desc)
+                && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                && !crate::texture::host_wrote(at)
+            {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -2351,8 +2380,9 @@ pub(crate) fn let_go_idle() {
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
     const PART: usize = 8192;
-    const MAX_SWEEP_US: u128 = 12_000;
+    let max_sweep_us: u128 = if critical { 20_000 } else { 12_000 };
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static AGE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
@@ -2363,18 +2393,32 @@ pub(crate) fn let_go_idle() {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let age_len = by_age.len();
+    let age_start = if age_len > 0 { AGE_FROM.load(Relaxed) % age_len } else { 0 };
+    let by_age_iter = by_age
+        .iter()
+        .skip(age_start)
+        .chain(by_age.iter().take(age_start))
+        .map(|&(_, at)| at);
     let mut looked = 0;
+    let mut age_looked = 0usize;
+    let mut first_unmade_pos: Option<usize> = None;
+    let mut hit_time_cap = false;
     let began = std::time::Instant::now();
-    for at in sweep_batch(&all, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in sweep_batch(&all, from, part).chain(by_age_iter) {
+        if part == 0 {
+            age_looked += 1;
+        }
         if bytes >= most {
             break;
         }
         // Bound sweeps (including `by_age` bursts) so large idle batches yield
         // cleanly instead of stalling frame submission.
-        if !whole && looked > 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
+        if !whole && looked > 0 && began.elapsed().as_micros() >= max_sweep_us {
             if part == PART {
                 FROM.store(at, Relaxed);
             }
+            hit_time_cap = true;
             break;
         }
         looked += 1;
@@ -2389,8 +2433,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let take_if_idle = |made: &mut Option<Made>| {
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2406,6 +2449,65 @@ pub(crate) fn let_go_idle() {
                 None
             }
         };
+        let mut candidate: Option<(usize, u32, u64)> = None;
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = take_if_idle(&mut made);
+            if taken.is_some() {
+                taken
+            } else {
+                if most != u64::MAX
+                    && let Some((host, _)) = made.as_ref()
+                {
+                    if std::sync::Arc::strong_count(host) > 1 {
+                        skip_arc += 1;
+                    } else if unmade_wait_bytes < most.saturating_sub(bytes) {
+                        let placed_unmapped =
+                            r.host.placed.load(Relaxed) && !crate::texture::committed(r.data().cast_const(), 1);
+                        let unmap_mature = placed_unmapped
+                            && crate::host::long_ago(used, idle_ms.max(3_000), IDLE_FRAMES);
+                        if unmap_mature || host.bytes > min_pinned_keep_bytes {
+                            use windows::core::Interface;
+                            let refs = crate::host::references(&host.texture);
+                            if refs > 1 {
+                                candidate = Some((host.texture.as_raw() as usize, refs, host.bytes));
+                            }
+                        } else {
+                            skip_small += 1;
+                        }
+                    }
+                }
+                None
+            }
+        };
+        let gone = if gone.is_some() {
+            gone
+        } else if let Some((raw, refs, cand_bytes)) = candidate {
+            // Drop `r.host.made` before locking descriptor slots (`HostHeap::made -> r.host.made`).
+            let heap_refs = crate::descriptor::kept_title_slots_count(raw);
+            if heap_refs > 0 && refs == 1 + heap_refs {
+                if crate::descriptor::unmake_kept_title_slots(raw) > 0 {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let retried = take_if_idle(&mut made);
+                    if retried.is_none() {
+                        // Old slot COM handles stay in `RETIRED` until `bury_lag()` finishes.
+                        if first_unmade_pos.is_none() && age_len > 0 {
+                            first_unmade_pos = Some((age_start + age_looked.saturating_sub(1)) % age_len);
+                        }
+                        unmade_wait += 1;
+                        unmade_wait_bytes += cand_bytes;
+                    }
+                    retried
+                } else {
+                    None
+                }
+            } else {
+                skip_refs += 1;
+                None
+            }
+        } else {
+            None
+        };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
@@ -2418,9 +2520,34 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    if part == 0 {
+        if hit_time_cap && age_len > 0 {
+            let next = first_unmade_pos.unwrap_or((age_start + age_looked) % age_len);
+            AGE_FROM.store(next, Relaxed);
+        } else {
+            AGE_FROM.store(0, Relaxed);
+        }
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if most != u64::MAX && went == 0 && age_len > 0 {
+        static LAST_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = LAST_LOG.load(Relaxed);
+        if now >= last + 5_000 && LAST_LOG.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+            tracing::info!(
+                candidates = age_len,
+                most_mib = most >> 20,
+                unmade_wait,
+                unmade_wait_mib = unmade_wait_bytes >> 20,
+                skip_arc,
+                skip_refs,
+                skip_small,
+                "texture sweep yielded 0 direct evictions under VRAM ceiling"
+            );
+        }
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -5755,10 +5882,25 @@ float4 lit() : SV_Target { return 1.0; }
         let big = ResourceDesc { width: 4096, height: 4096, mip_levels: 12, ..d };
         assert_eq!(drop_levels_for(&big, 1), 1);
 
-        // Character skin/face textures (< 2048 on either side) keep full resolution.
-        for (w, h, mips) in [(512, 512, 8), (1024, 1024, 10), (2048, 1024, 10)] {
-            let sub = ResourceDesc { width: w, height: h, mip_levels: mips, ..d };
-            assert_eq!(drop_levels_for(&sub, 1), 0, "expected {w}x{h} to preserve mips");
+        // Textures < 1024 on either side keep full resolution.
+        for (w, h, mips, fmt) in [
+            (512, 512, 8, 71),
+            (512, 1024, 9, 98),
+            // Uncompressed (28 RGBA8), BC3 (77), and BC5 normals (83) preserve 1024 detail.
+            (1024, 1024, 10, 28),
+            (1024, 1024, 10, 77),
+            (1024, 1024, 10, 83),
+            (2048, 1024, 10, 28),
+        ] {
+            let sub = ResourceDesc { width: w, height: h, mip_levels: mips, format: fmt, ..d };
+            assert_eq!(drop_levels_for(&sub, 1), 0, "expected {w}x{h} f{fmt} to preserve mips");
+        }
+
+        // Compressed 1024x1024 world/prop formats (BC1/BC4/BC6H/BC7) drop at most 1 mip.
+        for fmt in [71, 80, 95, 98, 99] {
+            let mid = ResourceDesc { width: 1024, height: 1024, mip_levels: 10, format: fmt, ..d };
+            assert_eq!(drop_levels_for(&mid, 1), 1, "expected 1024x1024 f{fmt} to drop 1 mip");
+            assert_eq!(drop_levels_for(&mid, 2), 1, "expected 1024x1024 f{fmt} to cap at 1 mip");
         }
 
         // Render targets (0x1), depth/stencil (0x2), UAVs (0x4), MSAA, and arrays stay untouched.

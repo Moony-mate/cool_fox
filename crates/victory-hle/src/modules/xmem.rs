@@ -19,9 +19,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -398,13 +399,13 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 const PAGE: usize = 64 << 10;
 
 /// Pages of physical-page sections committed so far (all of them under
-/// Wine, where sections are committed whole). Windows charges them to the
-/// system commit limit but not to the process's private bytes
-/// (`PagefileUsage`), so the title's own figure misses them.
-// shortcut: never lowered; sections are not decommitted, and a freed
-// section's pages stay committed while views of it remain. Pages committed
-// only by `View::map` (`VICTORY_SECTION_WINDOW=0`, or no kept view) set no
-// bit and are missed; set the bit there if that path matters.
+/// Wine, where sections are committed whole), lowered when a section drops.
+/// Windows charges them to the system commit limit but not to the process's
+/// private bytes (`PagefileUsage`), so the title's own figure misses them.
+// shortcut: individual freed slices stay committed while other slices or views
+// of the same section remain. Pages committed only by `View::map`
+// (`VICTORY_SECTION_WINDOW=0`, or no kept view) set no bit and are missed;
+// set the bit there if that path matters.
 static POOL_COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `fetch_or(bit)` returning `prev` set the bit (racing workers
@@ -562,6 +563,19 @@ impl Drop for Section {
                     Value: base as *mut c_void,
                 })
             };
+        }
+        let committed_pages = if on_wine() {
+            self.pages as u64
+        } else {
+            self.committed
+                .iter()
+                .map(|w| u64::from(w.load(Ordering::Relaxed).count_ones()))
+                .sum()
+        };
+        if committed_pages > 0 {
+            let _ = POOL_COMMITTED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                Some(total.saturating_sub(committed_pages))
+            });
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
@@ -796,6 +810,32 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    // Let Windows immediately discard freed physical RAM pages without
+    // pagefile writeback I/O during scene transitions.
+    if !gone.is_empty() && !on_wine() {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        for slice in &gone {
+            if let Some(&base) = slice.section.window.get()
+                && base != 0
+                && shown.at(slice).is_empty()
+                && (slice.section.committed[slice.index / 64].load(Ordering::Acquire)
+                    >> (slice.index % 64)
+                    & 1)
+                    != 0
+            {
+                // SAFETY: removed from `table.pages` and not present in `SHOWN`;
+                // MEM_RESET allows Windows to reclaim RAM without pagefile I/O.
+                unsafe {
+                    VirtualAlloc(
+                        (base + slice.index * PAGE) as *const c_void,
+                        PAGE,
+                        MEM_RESET,
+                        PAGE_READWRITE,
+                    );
+                }
+            }
+        }
+    }
     drop(gone);
     1
 }

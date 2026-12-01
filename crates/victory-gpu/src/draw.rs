@@ -891,6 +891,8 @@ const RECHECK_ALIASED_BLOCKS: usize = 16;
 /// Minimum frames between speculative `TextureRecheck` in-place re-uploads
 /// for the same slot.
 const RECHECK_REUPLOAD_COOLDOWN_FRAMES: u64 = 60;
+const RECHECK_ALIASED_MIN_BYTES: u64 = 128 << 10;
+const RECHECK_ALIASED_COOLDOWNS: [u64; 3] = [120, 300, 600];
 
 fn is_throttled_recheck(address: u64, bytes: u64) -> bool {
     bytes >= RECHECK_LARGE_BYTES
@@ -899,6 +901,27 @@ fn is_throttled_recheck(address: u64, bytes: u64) -> bool {
             address.saturating_add(bytes) as usize,
             RECHECK_ALIASED_BLOCKS,
         )
+}
+
+fn is_aliased_recheck(address: u64, bytes: u64) -> bool {
+    bytes >= RECHECK_ALIASED_MIN_BYTES
+        && crate::inplace::shown_elsewhere_at_least(
+            address as usize & !0xffff,
+            address.saturating_add(bytes) as usize,
+            1,
+        )
+}
+
+fn reupload_cooldown_frames(throttled: bool, aliased: bool, reuploads: u8) -> u64 {
+    if reuploads == 0 {
+        return 0;
+    }
+    if (throttled || aliased) && reuploads >= 2 {
+        let tier = usize::from(reuploads - 2).min(RECHECK_ALIASED_COOLDOWNS.len() - 1);
+        RECHECK_ALIASED_COOLDOWNS[tier]
+    } else {
+        RECHECK_REUPLOAD_COOLDOWN_FRAMES
+    }
 }
 
 fn first_texture_recheck(throttled: bool, changed_in_place: bool) -> u64 {
@@ -2958,17 +2981,28 @@ impl State {
             // was shown four frames late, over and over.
             let mut changed_in_place = false;
             let mut checked_throttled = false;
+            let mut checked_aliased = false;
+            let mut checked_reuploads = 0u8;
             if let Some(mut checked) = host.texture_slot_checked(index, write) {
-                let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, throttled, .. } =
-                    checked;
+                let TextureRecheck {
+                    address: at,
+                    bytes: len,
+                    fingerprint,
+                    unchanged_looks,
+                    uploaded,
+                    throttled,
+                    reuploads,
+                    aliased,
+                    ..
+                } = checked;
                 checked_throttled = throttled;
-                if checked.changed_in_place
-                    && frame.saturating_sub(uploaded) < RECHECK_REUPLOAD_COOLDOWN_FRAMES
-                {
+                checked_aliased = aliased;
+                let cooldown = reupload_cooldown_frames(throttled, aliased, reuploads);
+                if checked.changed_in_place && frame.saturating_sub(uploaded) < cooldown {
                     host.texture_slot_recheck(
                         index,
                         write,
-                        uploaded + RECHECK_REUPLOAD_COOLDOWN_FRAMES,
+                        uploaded + cooldown,
                         checked,
                     );
                     continue;
@@ -2985,6 +3019,13 @@ impl State {
                     continue;
                 }
                 changed_in_place = true;
+                checked_reuploads = reuploads.saturating_add(1);
+                if checked_aliased || is_aliased_recheck(at, len) {
+                    checked_aliased = true;
+                    if checked_reuploads >= 2 {
+                        checked_throttled = true;
+                    }
+                }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
@@ -3008,8 +3049,13 @@ impl State {
                 }
             }
             let schedule_recheck = |address, bytes| {
-                let throttled = checked_throttled || is_throttled_recheck(address, bytes);
-                let wait = first_texture_recheck(throttled, changed_in_place);
+                let aliased = checked_aliased || is_aliased_recheck(address, bytes);
+                let reuploads = checked_reuploads;
+                let throttled = checked_throttled
+                    || (aliased && reuploads >= 2)
+                    || is_throttled_recheck(address, bytes);
+                let cooldown = reupload_cooldown_frames(throttled, aliased, reuploads);
+                let wait = first_texture_recheck(throttled, changed_in_place).max(cooldown);
                 host.texture_slot_recheck(
                     index,
                     write,
@@ -3022,6 +3068,8 @@ impl State {
                         uploaded: frame,
                         changed_in_place,
                         throttled,
+                        reuploads,
+                        aliased,
                     },
                 );
             };
@@ -5442,6 +5490,13 @@ mod tests {
         assert_eq!(next_texture_recheck(0, false, true), Some((1, 400)));
         assert_eq!(next_texture_recheck(1, false, true), None);
         assert_eq!(next_texture_recheck(1, true, true), Some((1, 400)));
+
+        assert_eq!(super::reupload_cooldown_frames(false, true, 0), 0);
+        assert_eq!(super::reupload_cooldown_frames(false, true, 1), 60);
+        assert_eq!(super::reupload_cooldown_frames(false, true, 2), 120);
+        assert_eq!(super::reupload_cooldown_frames(true, true, 3), 300);
+        assert_eq!(super::reupload_cooldown_frames(true, true, 4), 600);
+        assert_eq!(super::reupload_cooldown_frames(true, false, 5), 600);
     }
 
     #[test]

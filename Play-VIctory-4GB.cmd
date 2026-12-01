@@ -57,9 +57,17 @@ if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_DYNAMIC_SLOTS set "VICTORY_DYNAMIC_SLOTS=65536"
 
-:: 4 GB VRAM tuning
+:: 4 GB VRAM & 16 GB RAM tuning
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
-if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=1024"
+if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=512"
+if not defined VICTORY_WINDOW_KB set "VICTORY_WINDOW_KB=512"
+if not defined VICTORY_WINDOW_TAILS set "VICTORY_WINDOW_TAILS=1"
+if not defined VICTORY_WINDOW_IDLE_MS set "VICTORY_WINDOW_IDLE_MS=2000"
+if not defined VICTORY_EXACT_TRIM set "VICTORY_EXACT_TRIM=1"
+if not defined VICTORY_PLACED_NORMAL set "VICTORY_PLACED_NORMAL=1"
+if not defined VICTORY_SCRATCH_SPARE_MB set "VICTORY_SCRATCH_SPARE_MB=32"
+if not defined VICTORY_POOL_BLOCK_MB set "VICTORY_POOL_BLOCK_MB=4"
+if not defined VICTORY_DSTORAGE_RAM_ACCOUNTING set "VICTORY_DSTORAGE_RAM_ACCOUNTING=1"
 rem Default 3072 MB reserved for render targets — leaves ~1 GB for textures on 4 GB VRAM. 1024 gives the texture queue more headroom.
 if not defined VICTORY_CARD_ROOM_FOR_TARGETS_MB set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=2048"
 rem Skip write-back of shader writes in WC copies >= 1 MB: saves ~360 MB/frame of compare/fetch/merge (VIctory-NVIDIA).

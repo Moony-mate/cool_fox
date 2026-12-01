@@ -718,6 +718,40 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Number of title descriptor slots (`< count`) across all live view heaps
+/// currently retaining `raw` (`ID3D12Resource::as_raw()`).
+#[cfg(windows)]
+pub(crate) fn kept_title_slots_count(raw: usize) -> u32 {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    heaps
+        .iter()
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
+        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .filter_map(|heap| heap.host.get()?.as_ref())
+        .map(|host| host.kept_title_slots_count(raw))
+        .sum()
+}
+
+/// Unmakes all title descriptor slots across all live view heaps retaining
+/// `raw` so [`crate::resource::let_go_idle`] can retire idle host textures.
+#[cfg(windows)]
+pub(crate) fn unmake_kept_title_slots(raw: usize) -> usize {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    heaps
+        .iter()
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
+        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .filter_map(|heap| heap.host.get()?.as_ref())
+        .map(|host| host.unmake_kept_title_slots(raw))
+        .sum()
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
@@ -1413,6 +1447,85 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Whether placed SRV/UAV resource & view descriptions zero ABI padding
+/// and inactive union words before hashing/deduplicating shapes
+/// (`VICTORY_PLACED_NORMAL`, on by default; set `=0` to disable).
+fn placed_normal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0"))
+}
+
+/// Canonical placed resource description (VIctory-NVIDIA 4eead678).
+/// Copy only initialized fields: words 1 and 13 are ABI padding.
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if !placed_normal() {
+        return words(desc);
+    }
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut fields = [0; 14];
+    // SAFETY: the caller supplies a possibly unaligned 56-byte ResourceDesc.
+    unsafe {
+        fields[0] = src.read_unaligned();
+        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(fields)
+}
+
+/// Canonical placed SRV/UAV (VIctory-NVIDIA 144aca0f).
+/// The first ten words are the host view description; the remaining six
+/// carry the address and console metadata. Never discard the latter.
+/// Unknown dimensions and inconsistent buffer/resource kinds keep the
+/// original representation. Read only the active union member for known kinds.
+fn placed_view_words(
+    desc: *const [u32; 16],
+    unordered: bool,
+    resource_kind: u32,
+) -> Option<[u32; 16]> {
+    if !placed_normal() {
+        return words(desc);
+    }
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    // SAFETY: the caller supplies a possibly unaligned 64-byte description.
+    let dimension = unsafe { src.add(1).read_unaligned() };
+    let (start, used) = if unordered {
+        // Buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D.
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, USED.get(dimension as usize).copied())
+    } else {
+        // Buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array,
+        // 3D, cube, cube array, acceleration structure.
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (4, USED.get(dimension as usize).copied())
+    };
+    let Some(used) = used.filter(|_| {
+        dimension != 0
+            && (1..=4).contains(&resource_kind)
+            && (resource_kind == 1) == (dimension == 1)
+    }) else {
+        return words(desc);
+    };
+    let mut fields = [0; 16];
+    // SAFETY: all reads lie within the supplied description. Read only
+    // the header, active union fields and console-specific tail.
+    unsafe {
+        fields[..if unordered { 2 } else { 3 }]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, out)| *out = src.add(i).read_unaligned());
+        for i in start..start + used {
+            fields[i] = src.add(i).read_unaligned();
+        }
+        fields[10..].copy_from_slice(&src.add(10).cast::<[u32; 6]>().read_unaligned());
+    }
+    Some(fields)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1422,7 +1535,9 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let Some(resource) = placed_resource_words(resource)
+        && let Some(desc) = placed_view_words(desc, false, resource[0])
+    {
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1433,7 +1548,9 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let Some(resource) = placed_resource_words(resource)
+        && let Some(desc) = placed_view_words(desc, true, resource[0])
+    {
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1827,14 +1944,19 @@ mod tests {
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut expected_resource = resource;
+        if placed_normal() {
+            expected_resource[1] = 0;
+            expected_resource[13] = 0;
+        }
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == expected_resource,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == expected_resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -1842,18 +1964,18 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, expected_resource, desc)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, expected_resource, desc)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(false, expected_resource, desc)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
@@ -1932,5 +2054,96 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// Placed SRV/UAV descriptions with dirty ABI padding or inactive union
+    /// tail words normalize to a single canonical shape (`VICTORY_PLACED_NORMAL`).
+    #[test]
+    fn placed_views_normalize_padding_and_inactive_union_words() {
+        if !inline() || !placed_normal() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+
+        // Texture2D resource (kind = 3) with unique width marker so no other test collides.
+        let mut res_a = [0u32; 14];
+        res_a[0] = 3; // TEXTURE2D
+        res_a[1] = 0xDEAD_BEEF; // ABI padding
+        res_a[4] = 0x1357_2468; // unique width marker
+        res_a[13] = 0xCAFE_BABE; // trailing ABI padding
+        let mut res_b = res_a;
+        res_b[1] = 0x1111_2222;
+        res_b[13] = 0x3333_4444;
+
+        let mut expected_res = res_a;
+        expected_res[1] = 0;
+        expected_res[13] = 0;
+
+        // Texture2D SRV (view dimension = 4): header [0..3], padding [3], active union [4..8], inactive [8..10], console tail [10..16].
+        let mut srv_a = [0u32; 16];
+        srv_a[0] = 28; // Format
+        srv_a[1] = 4; // TEXTURE2D
+        srv_a[2] = 5768; // Shader4ComponentMapping
+        srv_a[3] = 0xAAAA_BBBB; // padding
+        srv_a[4] = 0; // MostDetailedMip
+        srv_a[5] = 4; // MipLevels
+        srv_a[6] = 0; // PlaneSlice
+        srv_a[7] = 0; // ResourceMinLODClamp
+        srv_a[8] = 0xCCCC_DDDD; // inactive union word
+        srv_a[9] = 0xEEEE_FFFF; // inactive union word
+        srv_a[10] = 0x4000_0000; // address lo
+        srv_a[11] = 0x0000_000d; // address hi
+        srv_a[12] = 0x1234_5678; // console metadata preserved
+
+        let mut srv_b = srv_a;
+        srv_b[3] = 0x5555_6666;
+        srv_b[8] = 0x7777_8888;
+        srv_b[9] = 0x9999_0000;
+
+        let mut expected_srv = srv_a;
+        expected_srv[3] = 0;
+        expected_srv[8] = 0;
+        expected_srv[9] = 0;
+
+        create_placed_srv(null, &res_a, &srv_a, at);
+        assert_eq!(view(at), Some(View::Placed(false, expected_res, expected_srv)));
+        create_placed_srv(null, &res_b, &srv_b, at);
+        assert_eq!(view(at), Some(View::Placed(false, expected_res, expected_srv)));
+
+        // Texture2D UAV (view dimension = 4): header [0..2], active union [2..4], inactive [4..10], console tail [10..16].
+        let mut uav_a = [0u32; 16];
+        uav_a[0] = 28;
+        uav_a[1] = 4; // TEXTURE2D
+        uav_a[2] = 1; // MipSlice
+        uav_a[3] = 0; // PlaneSlice
+        for w in &mut uav_a[4..10] {
+            *w = 0xBEEF_0001;
+        }
+        uav_a[10] = 0x4001_0000;
+        uav_a[11] = 0x0000_000d;
+        uav_a[15] = 0x8765_4321;
+
+        let mut uav_b = uav_a;
+        for w in &mut uav_b[4..10] {
+            *w = 0xCAFE_0002;
+        }
+        let mut expected_uav = uav_a;
+        expected_uav[4..10].fill(0);
+
+        create_placed_uav(null, &res_a, &uav_a, at);
+        assert_eq!(view(at), Some(View::Placed(true, expected_res, expected_uav)));
+        create_placed_uav(null, &res_b, &uav_b, at);
+        assert_eq!(view(at), Some(View::Placed(true, expected_res, expected_uav)));
+
+        let shapes = VIEWS
+            .read()
+            .unwrap()
+            .shapes
+            .iter()
+            .filter(|s| s.1 == expected_res)
+            .count();
+        assert_eq!(shapes, 2, "exactly one SRV shape and one UAV shape despite dirty padding");
     }
 }

@@ -140,10 +140,10 @@ fn kept() -> u64 {
 /// [`kept`] for a limit asked in MiB, [`on_card`], host RAM class, and pressure.
 fn kept_limit_for(asked_mb: Option<u64>, card: bool, limited_ram: bool, pressured: bool) -> u64 {
     if asked_mb.is_none() && pressured {
-        return 0;
+        return 32 << 20;
     }
     if asked_mb.is_none() && limited_ram {
-        return 128 << 20;
+        return 64 << 20;
     }
     kept_for(asked_mb, card)
 }
@@ -384,13 +384,13 @@ mod tests {
     use super::{kept_for, kept_limit_for};
 
     /// Unset, as before: 768 MiB, 256 MiB in the card's memory. An asked
-    /// limit wins; limited RAM caps at 128 MiB and pressure drops to 0.
+    /// limit wins; limited RAM caps at 64 MiB and pressure drops to 32 MiB.
     #[test]
     fn kept_is_as_before_unless_asked() {
         assert_eq!(kept_for(None, false), 768 << 20);
         assert_eq!(kept_for(None, true), 256 << 20);
-        assert_eq!(kept_limit_for(None, false, true, false), 128 << 20);
-        assert_eq!(kept_limit_for(None, false, true, true), 0);
+        assert_eq!(kept_limit_for(None, false, true, false), 64 << 20);
+        assert_eq!(kept_limit_for(None, false, true, true), 32 << 20);
         assert_eq!(kept_limit_for(Some(64), false, true, true), 64 << 20);
         for card in [false, true] {
             assert_eq!(kept_for(Some(64), card), 64 << 20);

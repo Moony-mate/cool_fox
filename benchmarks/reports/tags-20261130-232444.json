@@ -1,0 +1,392 @@
+[
+  {
+    "timestamp_utc": "2026-11-30T23:23:20.846267Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 78.553346
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:26.071844Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 83.778923
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:27.551635Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 85.258714
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:28.424004Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 86.131083
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:29.465299Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 87.172378
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:30.275527Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 87.982606
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:30.933587Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 88.640666
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:32.207402Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 89.914481
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:33.634302Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 91.341381
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:34.535726Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 92.242805
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:35.452112Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 93.159191
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:36.471351Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 94.17843
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:38.201552Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 95.908631
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:39.930408Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 97.637487
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:41.422607Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 99.129686
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:42.696512Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 100.403591
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:43.690385Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 101.397464
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:44.860140Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 102.567219
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:45.829777Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 103.536856
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:47.001114Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 104.708193
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:48.096685Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 105.803764
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:49.345226Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 107.052305
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:50.521362Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 108.228441
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:51.667820Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 109.374899
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:52.664540Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 110.371619
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:53.556429Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 111.263508
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:54.678356Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 112.385435
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:55.698655Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 113.405734
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:56.615319Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 114.322398
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:57.734894Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 115.441973
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:58.859535Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 116.566614
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:23:59.980542Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 117.687621
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:01.001181Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 118.70826
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:02.403901Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 120.11098
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:03.625338Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 121.332417
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:04.747865Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 122.454944
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:05.766051Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 123.47313
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:06.701774Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 124.408853
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:07.867405Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 125.574484
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:09.437884Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 127.144963
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:10.554057Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 128.261136
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:11.504152Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 129.211231
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:12.574163Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 130.281242
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:13.393035Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 131.100114
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:14.436079Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 132.143158
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:15.354587Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 133.061666
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:16.272503Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 133.979582
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:17.010933Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 134.718012
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:18.719394Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 136.426473
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:19.890100Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 137.597179
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:21.140630Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 138.847709
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:22.008368Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 139.715447
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:23.075159Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 140.782238
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:23.968155Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 141.675234
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:24.914354Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 142.621433
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:25.908469Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 143.615548
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:26.721749Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 144.428828
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:27.737630Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 145.444709
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:28.634153Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 146.341232
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:29.627946Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 147.335025
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:30.518003Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 148.225082
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:31.302722Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 149.009801
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:32.335210Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 150.042289
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:33.225267Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 150.932346
+  },
+  {
+    "timestamp_utc": "2026-11-30T23:24:34.522224Z",
+    "key_name": "F11",
+    "tag": "[USER_TAG: LAG_SPIKE]",
+    "elapsed_s": 152.229303
+  }
+]

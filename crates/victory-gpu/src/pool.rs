@@ -563,13 +563,18 @@ pub(crate) fn texture_block_bytes() -> u64 {
     pool.blocks() as u64 * pool.size()
 }
 
+pub(crate) fn block_mib() -> [u64; 3] {
+    let tex_total = lock(&TEXTURES).total_bytes();
+    let tex_free = tex_total.saturating_sub(HELD.load(Ordering::Relaxed));
+    let stage_total = lock(&STAGING).total_bytes();
+    [tex_total >> 20, tex_free >> 20, stage_total >> 20]
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [
-        lock(&TEXTURES).total_bytes() >> 20,
-        lock(&STAGING).total_bytes() >> 20,
-    ]
+    let [tex, _, stage] = block_mib();
+    [tex, stage]
 }
 
 /// Drops idle empty upload staging blocks (non-blocking if `STAGING` is held).

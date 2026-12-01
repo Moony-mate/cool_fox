@@ -157,6 +157,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Reverse index from `ID3D12Resource::as_raw()` to title descriptor slots
+    /// (`< count`) currently holding it in `kept`, so [`crate::resource::let_go_idle`]
+    /// can safely unmake cold slots before evicting their host texture.
+    kept_by_res: Mutex<std::collections::HashMap<usize, Vec<u32>>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -956,6 +960,10 @@ pub(crate) struct TextureRecheck {
     pub(crate) changed_in_place: bool,
     /// Large or heavily aliased resource using extended recheck backoff.
     pub(crate) throttled: bool,
+    /// Number of in-place re-uploads triggered for this descriptor write.
+    pub(crate) reuploads: u8,
+    /// Backing pages (`>= 128 KiB`) are mapped at additional virtual addresses.
+    pub(crate) aliased: bool,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -1085,10 +1093,13 @@ impl TextureQueue {
     }
 
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
-    /// not all of it: looked at again from frame `due`.
+    /// not all of it: looked at again from frame `due`. Clears any stale
+    /// whole-upload recheck state so partial streaming retries cannot loop
+    /// as phantom in-place changes.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.reschedule(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            w.checked = TextureRecheck::default();
         }
     }
 
@@ -1687,6 +1698,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_by_res: Mutex::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2887,20 +2899,37 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned) and retires any COM resources held in those slots so idle
+    /// textures are not pinned after their command list finishes.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        let mut retired = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                let mut given = 0u32;
+                for (offset, taken) in slots.iter_mut().enumerate() {
+                    if *taken {
+                        given += 1;
+                        *taken = false;
+                    }
+                    if let Some(slot) = self.kept.get(self.count as usize + at as usize + offset)
+                        && let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        retired.push(old);
+                    }
+                }
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for old in retired {
+            crate::host::retire_resource(old);
         }
     }
 
@@ -3058,9 +3087,27 @@ impl HostHeap {
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old_raw = slot.as_ref().map(|r| r.as_raw() as usize);
+            let new_raw = resource.as_ref().map(|r| r.as_raw() as usize);
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if old_raw == new_raw {
                 return;
+            }
+            if index < self.count {
+                let mut by_res = self.kept_by_res.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(raw) = old_raw
+                    && let Some(slots) = by_res.get_mut(&raw)
+                {
+                    if let Some(pos) = slots.iter().position(|&s| s == index) {
+                        slots.swap_remove(pos);
+                    }
+                    if slots.is_empty() {
+                        by_res.remove(&raw);
+                    }
+                }
+                if let Some(raw) = new_raw {
+                    by_res.entry(raw).or_default().push(index);
+                }
             }
             std::mem::replace(&mut *slot, resource)
         };
@@ -3074,6 +3121,43 @@ impl HostHeap {
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Title descriptor slot count (`< self.count`) currently viewing `raw`.
+    pub(crate) fn kept_title_slots_count(&self, raw: usize) -> u32 {
+        self.kept_by_res
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&raw)
+            .map_or(0, |slots| slots.len() as u32)
+    }
+
+    /// Unmakes all title descriptor slots (`< self.count`) viewing `raw` so
+    /// an idle `HostTexture` can be evicted without dangling descriptors.
+    pub(crate) fn unmake_kept_title_slots(&self, raw: usize) -> usize {
+        let slots: Vec<u32> = {
+            let by_res = self.kept_by_res.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slots) = by_res.get(&raw) else {
+                return 0;
+            };
+            slots.clone()
+        };
+        let mut unmade = 0;
+        for slot in slots {
+            let _made = self.made.lock(slot);
+            if self
+                .kept_in(slot)
+                .is_some_and(|r| windows::core::Interface::as_raw(&r) as usize == raw)
+            {
+                if self.made.get(slot).unwrap_or(0) == 0 {
+                    self.keep(slot, None);
+                } else {
+                    self.unmake(slot);
+                }
+                unmade += 1;
+            }
+        }
+        unmade
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -5851,8 +5935,12 @@ mod tests {
         assert_eq!(q.due(4, 3), due);
         for (slot, write) in due {
             match slot {
-                1 => q.recheck(slot, write, 10, TextureRecheck { address: 16, bytes: 8, fingerprint: 1, unchanged_looks: 0, uploaded: 4, changed_in_place: false, throttled: false }),
-                2 => q.partly(slot, write, 8, 4),
+                1 => q.recheck(slot, write, 10, TextureRecheck { address: 16, bytes: 8, fingerprint: 1, unchanged_looks: 0, uploaded: 4, changed_in_place: false, throttled: false, ..Default::default() }),
+                2 => {
+                    q.recheck(slot, write, 9, TextureRecheck { address: 32, bytes: 16, fingerprint: 7, unchanged_looks: 0, uploaded: 1, changed_in_place: false, throttled: false, ..Default::default() });
+                    q.partly(slot, write, 8, 4);
+                    assert!(q.checked(slot, write).is_none(), "partly() must clear stale recheck state");
+                }
                 _ => q.hold(slot, write, 12),
             }
         }
@@ -6678,5 +6766,62 @@ mod bake_flip_tests {
         probe_view_limit();
         let limit = victory_shader::emit::view_heap_limit();
         assert!(limit >= PORTABLE_VIEWS - 1);
+    }
+
+    #[test]
+    fn unmake_kept_title_slots_releases_slot_references() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: valid test texture creation on live device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+        let raw = windows::core::Interface::as_raw(&tex) as usize;
+        heap.made.set(1, 0x1001);
+        heap.made.set(3, 0x1002);
+        heap.keep(1, Some(tex.clone()));
+        heap.keep(3, Some(tex.clone()));
+        assert_eq!(heap.kept_title_slots_count(raw), 2);
+        assert!(crate::host::references(&tex) >= 3);
+
+        assert_eq!(heap.unmake_kept_title_slots(raw), 2);
+        assert_eq!(heap.kept_title_slots_count(raw), 0);
+        assert!(heap.kept_in(1).is_none());
+        assert!(heap.kept_in(3).is_none());
+        assert_eq!(heap.made.get(1), Some(0));
+        assert_eq!(heap.made.get(3), Some(0));
+        if crate::host::bury_lag() == 0 && crate::queue::queued() == 0 {
+            assert_eq!(crate::host::references(&tex), 1);
+        }
+
+        // Dynamic slots released when a command list finishes must also release `kept`.
+        let dyn_first = heap.dynamic(2).expect("dynamic slots available");
+        heap.keep(dyn_first, Some(tex.clone()));
+        assert!(heap.kept_in(dyn_first).is_some());
+        heap.release(dyn_first, 2);
+        assert!(heap.kept_in(dyn_first).is_none());
     }
 }

@@ -11,6 +11,8 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static CRITICAL_PRESSURE: AtomicBool = AtomicBool::new(false);
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -122,15 +124,28 @@ pub(crate) fn limited_host_ram() -> bool {
 
 #[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    next_pressure_for(was, false, physical, commit, 0)
+    next_pressure_for(was, false, physical, commit, 0, 0)
 }
 
-fn next_pressure_for(was: bool, limited: bool, physical: u64, commit: u64, working_set: u64) -> bool {
+fn next_pressure_for(
+    was: bool,
+    limited: bool,
+    physical: u64,
+    commit: u64,
+    working_set: u64,
+    private_bytes: u64,
+) -> bool {
     if limited {
         if was {
-            physical < 5500 * MIB || commit < 5500 * MIB || working_set > 8500 * MIB
+            physical < 5500 * MIB
+                || commit < 5500 * MIB
+                || working_set > 8500 * MIB
+                || private_bytes > 9500 * MIB
         } else {
-            physical < 4500 * MIB || commit <= 4 * GIB || working_set > 9500 * MIB
+            physical < 4500 * MIB
+                || commit <= 4 * GIB
+                || working_set > 9500 * MIB
+                || private_bytes > 10_500 * MIB
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -139,12 +154,25 @@ fn next_pressure_for(was: bool, limited: bool, physical: u64, commit: u64, worki
     }
 }
 
-fn next_critical_for(was: bool, limited: bool, physical: u64, commit: u64, working_set: u64) -> bool {
+fn next_critical_for(
+    was: bool,
+    limited: bool,
+    physical: u64,
+    commit: u64,
+    working_set: u64,
+    private_bytes: u64,
+) -> bool {
     if limited {
         if was {
-            physical < 3600 * MIB || commit < 3072 * MIB || working_set > 10_000 * MIB
+            physical < 3600 * MIB
+                || commit < 3072 * MIB
+                || working_set > 10_000 * MIB
+                || private_bytes > 10_500 * MIB
         } else {
-            physical < 2800 * MIB || commit < 2048 * MIB || working_set > 11_000 * MIB
+            physical < 2800 * MIB
+                || commit < 2048 * MIB
+                || working_set > 11_000 * MIB
+                || private_bytes > 11_500 * MIB
         }
     } else if was {
         physical < 2560 * MIB || commit < 2560 * MIB
@@ -153,8 +181,37 @@ fn next_critical_for(was: bool, limited: bool, physical: u64, commit: u64, worki
     }
 }
 
+fn next_shared_pressure(
+    was_pressured: bool,
+    was_critical: bool,
+    shared_budget: u64,
+    shared_used: u64,
+) -> (bool, bool) {
+    if shared_budget == 0 {
+        return (false, false);
+    }
+    let pct = (u128::from(shared_used) * 100 / u128::from(shared_budget)) as u64;
+    let critical = if was_critical { pct >= 82 } else { pct >= 88 };
+    let pressured = critical || if was_pressured { pct >= 72 } else { pct >= 80 };
+    (pressured, critical)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    if let Some([_, _, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
+        let was_sp = SHARED_PRESSURED.load(Ordering::Relaxed);
+        let was_sc = SHARED_CRITICAL.load(Ordering::Relaxed);
+        let (sp, sc) = next_shared_pressure(was_sp, was_sc, shared_budget, shared_used);
+        SHARED_PRESSURED.store(sp, Ordering::Relaxed);
+        SHARED_CRITICAL.store(sc, Ordering::Relaxed);
+        if sc && !was_sc {
+            tracing::warn!(
+                shared_mb = shared_used >> 20,
+                shared_budget_mb = shared_budget >> 20,
+                "WDDM shared GPU memory critical (>=88%): trimming pools and flushing retired buffers"
+            );
+        }
+    }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     let (working_set, private_bytes) = process_memory_bytes().unwrap_or((0, 0));
@@ -168,10 +225,10 @@ pub(crate) fn refresh() {
         PRIVATE_BYTES.store(private_bytes, Ordering::Relaxed);
     }
     let limited = limited_host_ram();
-    let was = pressured();
-    let pressure = next_pressure_for(was, limited, physical, commit, working_set);
-    let was_critical = critical_pressure();
-    let critical = next_critical_for(was_critical, limited, physical, commit, working_set);
+    let was = PRESSURED.load(Ordering::Relaxed);
+    let pressure = next_pressure_for(was, limited, physical, commit, working_set, private_bytes);
+    let was_critical = CRITICAL_PRESSURE.load(Ordering::Relaxed);
+    let critical = next_critical_for(was_critical, limited, physical, commit, working_set, private_bytes);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -247,9 +304,14 @@ pub(crate) fn process_telemetry() -> Option<(u64, u64, u64, u64)> {
     (ws > 0 && free_phys != u64::MAX).then_some((ws, private, free_phys, avail_commit))
 }
 
-/// Periodically trims cold mapped/standby pages from the process working set
-/// on `<= 32 GiB` hosts when pressured or critical, without blocking callers.
+/// Opt-in process working-set trim (`VICTORY_TRIM_WS=1`). Off by default:
+/// `K32EmptyWorkingSet` evicts active private GPU/CPU pages straight to `C:\pagefile.sys`
+/// without lowering Private Commit, inducing heavy pagefile write/read thrashing.
 pub(crate) fn trim_working_set() {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_TRIM_WS").is_some_and(|v| v == "1")) {
+        return;
+    }
     if !limited_host_ram() || !pressured() {
         return;
     }
@@ -283,10 +345,12 @@ pub(crate) fn headroom() -> Option<u64> {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
+        || SHARED_PRESSURED.load(Ordering::Relaxed)
+        || SHARED_CRITICAL.load(Ordering::Relaxed)
 }
 
 pub(crate) fn critical_pressure() -> bool {
-    CRITICAL_PRESSURE.load(Ordering::Relaxed)
+    CRITICAL_PRESSURE.load(Ordering::Relaxed) || SHARED_CRITICAL.load(Ordering::Relaxed)
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB), an allocation
@@ -339,18 +403,22 @@ mod tests {
 
     #[test]
     fn limited_ram_triggers_early_pressure_and_critical_tiers() {
-        assert!(next_pressure_for(false, true, 4499 * MIB, 12 * GIB, 7000 * MIB));
-        assert!(next_pressure_for(false, true, 6 * GIB, 12 * GIB, 9501 * MIB));
-        assert!(!next_pressure_for(false, true, 4600 * MIB, 12 * GIB, 9000 * MIB));
-        assert!(next_pressure_for(true, true, 5400 * MIB, 12 * GIB, 8000 * MIB));
-        assert!(next_pressure_for(true, true, 6000 * MIB, 12 * GIB, 8600 * MIB));
-        assert!(!next_pressure_for(true, true, 5500 * MIB, 5500 * MIB, 8500 * MIB));
+        assert!(next_pressure_for(false, true, 4499 * MIB, 12 * GIB, 7000 * MIB, 0));
+        assert!(next_pressure_for(false, true, 6 * GIB, 12 * GIB, 9501 * MIB, 0));
+        assert!(next_pressure_for(false, true, 6 * GIB, 12 * GIB, 2500 * MIB, 10_501 * MIB));
+        assert!(!next_pressure_for(false, true, 4600 * MIB, 12 * GIB, 9000 * MIB, 10_000 * MIB));
+        assert!(next_pressure_for(true, true, 5400 * MIB, 12 * GIB, 8000 * MIB, 0));
+        assert!(next_pressure_for(true, true, 6000 * MIB, 12 * GIB, 8600 * MIB, 0));
+        assert!(next_pressure_for(true, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 9501 * MIB));
+        assert!(!next_pressure_for(true, true, 5500 * MIB, 5500 * MIB, 8500 * MIB, 9500 * MIB));
 
-        assert!(next_critical_for(false, true, 2799 * MIB, 12 * GIB, 8000 * MIB));
-        assert!(next_critical_for(false, true, 6000 * MIB, 12 * GIB, 11_001 * MIB));
-        assert!(!next_critical_for(false, true, 3000 * MIB, 12 * GIB, 10_500 * MIB));
-        assert!(next_critical_for(true, true, 3500 * MIB, 12 * GIB, 9000 * MIB));
-        assert!(!next_critical_for(true, true, 3600 * MIB, 3072 * MIB, 10_000 * MIB));
+        assert!(next_critical_for(false, true, 2799 * MIB, 12 * GIB, 8000 * MIB, 0));
+        assert!(next_critical_for(false, true, 6000 * MIB, 12 * GIB, 11_001 * MIB, 0));
+        assert!(next_critical_for(false, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 11_501 * MIB));
+        assert!(!next_critical_for(false, true, 3000 * MIB, 12 * GIB, 10_500 * MIB, 11_000 * MIB));
+        assert!(next_critical_for(true, true, 3500 * MIB, 12 * GIB, 9000 * MIB, 0));
+        assert!(next_critical_for(true, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 10_501 * MIB));
+        assert!(!next_critical_for(true, true, 3600 * MIB, 3072 * MIB, 10_000 * MIB, 10_500 * MIB));
     }
 
     #[test]
@@ -363,5 +431,17 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn shared_gpu_memory_pressure_uses_80_and_88_percent_with_hysteresis() {
+        assert_eq!(next_shared_pressure(false, false, 0, 100), (false, false));
+        assert_eq!(next_shared_pressure(false, false, 100, 79), (false, false));
+        assert_eq!(next_shared_pressure(false, false, 100, 80), (true, false));
+        assert_eq!(next_shared_pressure(true, false, 100, 72), (true, false));
+        assert_eq!(next_shared_pressure(true, false, 100, 71), (false, false));
+        assert_eq!(next_shared_pressure(false, false, 100, 88), (true, true));
+        assert_eq!(next_shared_pressure(true, true, 100, 82), (true, true));
+        assert_eq!(next_shared_pressure(true, true, 100, 81), (true, false));
     }
 }

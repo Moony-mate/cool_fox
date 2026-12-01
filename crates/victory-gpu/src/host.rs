@@ -562,6 +562,9 @@ fn sweep() {
         trim_spare_chunks();
         send::trim_spare();
         crate::pool::trim_staging();
+        if critical {
+            bury_now(FINISHED.load(Ordering::Acquire));
+        }
     }
     crate::shadow::trim_snapshots(pressured, critical);
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -622,6 +625,42 @@ pub(crate) fn bury_lag() -> u64 {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
+}
+
+/// Emergency WDDM SHARED / commit reclaim when an allocation or command list
+/// hits `E_OUTOFMEMORY`, throttled so concurrent callers don't spin.
+fn emergency_reclaim() {
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < last + 250
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    bury_now(FINISHED.load(Ordering::Acquire));
+    trim_spare_chunks();
+    send::trim_spare();
+    crate::pool::trim_staging();
+    crate::shadow::trim_snapshots(true, true);
+    crate::shadow::clear_snapshot_pool();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+}
+
+fn bury_now(finished: u64) {
+    let lag = if crate::residency::critical_commit() { 0 } else { bury_lag() };
+    let finished = finished.saturating_sub(lag);
+    let done: Vec<(u64, Retired)> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        if n == 0 {
+            return;
+        }
+        retired.drain(..n).collect()
+    };
+    drop(done);
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
@@ -2428,7 +2467,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let most = if crate::residency::critical_pressure() {
-        0
+        (16 << 20).min(spare_most())
     } else if crate::residency::pressured() {
         (32 << 20).min(spare_most())
     } else {
@@ -4521,7 +4560,6 @@ mod card_steps;
 // Only the diagnostics build reports removed devices.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
-#[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
 mod send;
@@ -9998,10 +10036,7 @@ fn stepped_upload_sizes(preferred: u64, min_size: u64) -> Vec<u64> {
 }
 
 fn reclaim_host_upload_memory() {
-    crate::pool::trim_staging();
-    send::trim_spare();
-    trim_spare_chunks();
-    crate::shadow::trim_snapshots(true, true);
+    emergency_reclaim();
 }
 
 /// The swap chain formats a presented texture can be copied into: its own
@@ -10031,7 +10066,7 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
-    #[cfg(feature = "diagnostics")]
+    /// The numbers panel (F3), available in every build.
     panel: panel::Panel,
 }
 
@@ -10063,7 +10098,6 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
@@ -10220,16 +10254,47 @@ impl Meter {
                     mb(kinds[3]),
                 );
                 if let Some((ws, private, free_phys, avail_commit)) = crate::residency::process_telemetry() {
+                    let shadow_live = crate::shadow::live_bytes();
+                    let loose_win = crate::shadow::loose_bytes();
+                    let exact_win = crate::shadow::exact_bytes();
+                    let snap_pool = crate::shadow::snapshot_pool_bytes();
+                    let host_upload = ALIVE[2].load(Ordering::Relaxed) + ALIVE[7].load(Ordering::Relaxed);
+                    let tex_staging = crate::texture::live_staging_bytes();
+                    let pipe = crate::pipeline::kept();
+                    let pipeline_mem = pipe[1] + pipe[3];
+                    let [dxgi_local, dxgi_shared] = host()
+                        .and_then(|h| h.video_memory_groups())
+                        .map_or([0, 0], |[own, shared]| [own[1], shared[1]]);
                     tracing::info!(
                         process_ws_mib = mb(ws),
                         process_private_mib = mb(private),
                         physical_free_mib = mb(free_phys),
                         available_commit_mib = mb(avail_commit),
-                        "process host memory: {} MiB working set, {} MiB private commit, {} MiB free phys, {} MiB avail commit",
+                        shadow_live_mib = mb(shadow_live),
+                        loose_win_mib = mb(loose_win),
+                        card_staging_mib = mb(buffers),
+                        exact_win_mib = mb(exact_win),
+                        snap_pool_mib = mb(snap_pool),
+                        host_upload_mib = mb(host_upload),
+                        tex_staging_mib = mb(tex_staging),
+                        dxgi_local_mib = mb(dxgi_local),
+                        dxgi_shared_mib = mb(dxgi_shared),
+                        pipeline_mib = mb(pipeline_mem),
+                        "process host memory: {} MiB working set, {} MiB private commit, {} MiB free phys, {} MiB avail commit | breakdown MiB: shadow={} (loose={} card_stage={} exact={}) snap_pool={} upload={} tex_stage={} dxgi_local={} dxgi_shared={} pipe={}",
                         mb(ws),
                         mb(private),
                         mb(free_phys),
                         mb(avail_commit),
+                        mb(shadow_live),
+                        mb(loose_win),
+                        mb(buffers),
+                        mb(exact_win),
+                        mb(snap_pool),
+                        mb(host_upload),
+                        mb(tex_staging),
+                        mb(dxgi_local),
+                        mb(dxgi_shared),
+                        mb(pipeline_mem),
                     );
                 }
             }
@@ -10651,7 +10716,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -10700,7 +10764,6 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             showing.end();
@@ -10755,7 +10818,6 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
         }
@@ -11037,6 +11099,10 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
+                if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    emergency_reclaim();
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
