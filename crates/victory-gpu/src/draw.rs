@@ -3144,9 +3144,17 @@ impl State {
             // Held from the free-pieces decision until the host texture is
             // made: it is cut from a free piece or not made at all.
             let mut only_free = None;
+            // Its host copy was let go to be made again in another block
+            // (`crate::resource::compact`).
+            let moved = host.texture_slot_moved(index);
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                // (Such a slot has its texture in this sense: the new copy
+                // takes what the old one gives back, in whatever block has
+                // the room; held to the holes of the blocks in use, most
+                // found none.)
+                let has_its_texture = moved
+                    || reupload_when_full()
+                        && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 // One that fits in a free piece of the blocks there are is
                 // made all the same: it takes no more of the card. Refused,
                 // a slot the title gave a new texture read zeros for the rest
@@ -3212,8 +3220,9 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_copies()
-                && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
+                && (moved
+                    || crate::resource::held_copies()
+                        && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
@@ -3288,7 +3297,17 @@ impl State {
                     sync.publish.push((index, handle, key));
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
-                        let _ = host.mirror(index, handle, true);
+                        if moved {
+                            // Another slot of the texture had the new copy
+                            // made and filled: this one is made from it too
+                            // (`mirror` leaves a slot of the same view as it
+                            // is, holding the old copy), when the lists
+                            // before this one, which hold that upload, have run.
+                            host.texture_slot_flip(list, index, handle);
+                            host.texture_slot_moved_done(index);
+                        } else {
+                            let _ = host.mirror(index, handle, true);
+                        }
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
@@ -3356,6 +3375,9 @@ impl State {
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
+                if moved {
+                    host.texture_slot_moved_done(index);
+                }
             }
             if late && let Some(handle) = heap.handle(index) {
                 host.texture_slot_show_after(list, index, handle);

@@ -639,6 +639,12 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`no_reset`], for what this thread does.
+    static NO_RESET_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether an asking walks the pages without the kernel's reset, and resets
 /// only the pages it found written after (`VICTORY_ASK_NORESET=1`; off by
 /// default). What is answered is the same: a page found written is reset
@@ -647,6 +653,10 @@ thread_local! {
 fn no_reset() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_ASK_NORESET") {
+        return on;
+    }
+    #[cfg(test)]
+    if let Some(on) = NO_RESET_IN_TEST.get() {
         return on;
     }
     // Read here: askings that reset only what they found.
@@ -698,11 +708,107 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 }
 
 /// The pages of `[first, last)` the kernel says were written since it was
-/// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
-/// memory of one reservation. The caller holds the range ([`Asking`]).
+/// last asked, in order, each once, with their written parts; `None` if any
+/// part of the range is not write-watched memory or querying fails
+/// unrecoverably. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    kernel_written_with(first, last, no_reset(), watch_chunk())
+}
+
+/// Fallback when a direct `GetWriteWatch` fails (for instance because the
+/// range spans multiple write-watched `AllocationBase` reservations): walks
+/// `[start_addr, end_addr)` by `AllocationBase`, querying each `MEM_PRIVATE`
+/// reservation non-destructively (`flags = 0`) and returning `None` without
+/// clearing any dirty bits if any sub-range is `MEM_FREE`, non-`MEM_PRIVATE`
+/// (`MEM_MAPPED`, `MEM_IMAGE`), or non-write-watched `MEM_PRIVATE`. Only after
+/// every sub-range succeeds are the recorded slices reset per reservation/chunk
+/// so `ResetWriteWatch` never crosses an `AllocationBase` boundary.
+fn kernel_written_by_reservation(
+    found: &mut [usize],
+    start_addr: usize,
+    end_addr: usize,
+    mut filled: usize,
+    chunk_bytes: usize,
+    reset_slices: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        GetWriteWatch, MEM_FREE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+
+    let mut cur = start_addr;
+    while cur < end_addr {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State == MEM_FREE || info.Type != MEM_PRIVATE {
+            return None;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if region_end <= cur {
+            return None;
+        }
+        let alloc_base = info.AllocationBase as usize;
+        let mut sub_end = region_end;
+        while sub_end < end_addr {
+            // SAFETY: plain data filled in by the query.
+            let mut next_info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { VirtualQuery(sub_end as *const _, &mut next_info, size_of_val(&next_info)) };
+            if n == 0 || next_info.AllocationBase as usize != alloc_base {
+                break;
+            }
+            let next_end = (next_info.BaseAddress as usize).saturating_add(next_info.RegionSize);
+            if next_end <= sub_end {
+                return None;
+            }
+            sub_end = next_end;
+        }
+        let sub_end = sub_end.min(end_addr);
+
+        let res_start = filled;
+        let mut pos = cur;
+        while pos < sub_end {
+            let step_end = pos.saturating_add(chunk_bytes).min(sub_end);
+            let mut n = found.len() - filled;
+            let mut granularity = 0;
+            // SAFETY: `found` holds `(last - first) * PAGE / KERNEL_PAGE` entries,
+            // `filled` used; `sub_end - cur` is a disjoint `KERNEL_PAGE`-aligned
+            // slice inside `[first * PAGE, end_addr)`.
+            let step_failed = unsafe {
+                GetWriteWatch(
+                    0,
+                    pos as *const _,
+                    step_end - pos,
+                    found.as_mut_ptr().add(filled).cast(),
+                    &mut n,
+                    &mut granularity,
+                )
+            } != 0;
+            if step_failed {
+                return None;
+            }
+            filled += n;
+            pos = step_end;
+        }
+        if filled > res_start {
+            reset_slices.push((res_start, filled));
+        }
+        cur = sub_end;
+    }
+
+    for &(s, e) in reset_slices.iter() {
+        reset_found(&found[s..e]);
+    }
+    Some(filled)
+}
+
+fn kernel_written_with(first: usize, last: usize, keep: bool, chunk: Option<usize>) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if first >= last {
+        return Some(Vec::new());
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -716,8 +822,13 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         // one lock for all of memory held, through the whole range (12 ms
         // for some of the title's heaps), and every fault, protection change
         // and question about memory of every thread waits behind it.
-        let keep = no_reset();
-        let chunk = watch_chunk().unwrap_or(last - first).max(1);
+        // Multi-chunk runs query non-destructively and reset per chunk only
+        // after all chunks succeed so a failure never drops prefix bits and
+        // `ResetWriteWatch` never crosses a chunk-aligned `AllocationBase`.
+        let chunk = chunk.unwrap_or(last - first).clamp(1, last - first);
+        let multi_chunk = chunk < last - first;
+        let flags = if keep || multi_chunk { 0 } else { WRITE_WATCH_FLAG_RESET };
+        let mut chunk_slices: Vec<(usize, usize)> = Vec::new();
         let mut failed = false;
         let mut filled = 0;
         let mut from = first;
@@ -728,7 +839,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             // them used.
             failed = unsafe {
                 GetWriteWatch(
-                    if keep { 0 } else { WRITE_WATCH_FLAG_RESET },
+                    flags,
                     (from * PAGE) as *const _,
                     (to - from) * PAGE,
                     found.as_mut_ptr().add(filled).cast(),
@@ -739,22 +850,47 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             if failed {
                 break;
             }
+            if multi_chunk && n > 0 {
+                chunk_slices.push((filled, filled + n));
+            }
             filled += n;
             from = to;
         }
-        count = filled;
+        let succeeded = if failed {
+            match kernel_written_by_reservation(
+                &mut found[..count],
+                from * PAGE,
+                last * PAGE,
+                filled,
+                chunk * PAGE,
+                &mut chunk_slices,
+            ) {
+                Some(total) => {
+                    count = total;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            count = filled;
+            if multi_chunk {
+                for &(s, e) in &chunk_slices {
+                    reset_found(&found[s..e]);
+                }
+            } else if keep {
+                reset_found(&found[..count]);
+            }
+            true
+        };
         #[cfg(feature = "diagnostics")]
         {
-            tally(10, u64::from(failed));
+            tally(10, u64::from(!succeeded));
             tally(11, started.elapsed().as_nanos() as u64);
         }
-        if failed {
+        if !succeeded {
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
-        }
-        if keep {
-            reset_found(&found[..count]);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -3853,6 +3989,9 @@ fn allocation_end(at: usize, inside: usize) -> usize {
     let mut end = at;
     let mut next = ask(inside.max(at));
     while let Some(to) = next {
+        if to <= end {
+            break;
+        }
         end = to;
         next = ask(to);
     }
@@ -4155,6 +4294,522 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    struct AllocGuard(usize);
+    impl Drop for AllocGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: reservation owned by this guard.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    struct ViewGuard {
+        section: windows_sys::Win32::Foundation::HANDLE,
+        view: usize,
+        len: usize,
+    }
+    impl Drop for ViewGuard {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            if self.view != 0 {
+                title_memory_unmapping(self.view, self.len);
+                // SAFETY: view owned by this guard.
+                unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut _ }) };
+            }
+            if !self.section.is_null() {
+                // SAFETY: section handle owned by this guard.
+                unsafe { CloseHandle(self.section) };
+            }
+        }
+    }
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            NO_RESET_IN_TEST.set(None);
+        }
+    }
+
+    #[test]
+    fn spanning_adjacent_write_watch_reservations_reports_dirty_pages() {
+        let base = far(4 * PAGE);
+        // SAFETY: two distinct adjacent write-watched reservations in our reserved cell.
+        let p1 = AllocGuard(unsafe {
+            VirtualAlloc(
+                base as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        // SAFETY: second adjacent reservation starting at `base + 2 * PAGE`.
+        let p2 = AllocGuard(unsafe {
+            VirtualAlloc(
+                (base + 2 * PAGE) as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        assert_eq!(p1.0, base);
+        assert_eq!(p2.0, base + 2 * PAGE);
+
+        let (none, before) = writes(base, base + 4 * PAGE, false).expect("adjacent watched");
+        assert!(before.iter().all(|&(_, w)| w < none), "{before:?}");
+
+        // SAFETY: committed pages inside our two reservations.
+        unsafe {
+            ((base + PAGE + 16) as *mut u8).write(1);
+            ((base + 2 * PAGE + 32) as *mut u8).write(2);
+        }
+        let (now, after) = writes(base, base + 4 * PAGE, false).expect("adjacent watched");
+        let new = |w: Vec<(usize, u64)>, since: u64| w.into_iter().filter(|w| w.1 > since).collect::<Vec<_>>();
+        assert_eq!(
+            new(after, none),
+            [(base / PAGE + 1, now), (base / PAGE + 2, now)]
+        );
+
+        let (later, clean) = writes(base, base + 4 * PAGE, false).expect("adjacent watched");
+        assert!(later > now);
+        assert!(new(clean, now).is_empty());
+    }
+
+    #[test]
+    fn spanning_reservations_preserves_reset_and_no_reset_modes() {
+        let _guard = ResetGuard;
+
+        // 1) Cross-boundary chunk (3 + 1 pages with chunk = 2): chunk 1 succeeds, chunk 2 falls back.
+        let base = far(4 * PAGE);
+        // SAFETY: two distinct adjacent write-watched reservations in our reserved cell.
+        let p1 = AllocGuard(unsafe {
+            VirtualAlloc(
+                base as *const _,
+                3 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        // SAFETY: second adjacent reservation at `base + 3 * PAGE`.
+        let p2 = AllocGuard(unsafe {
+            VirtualAlloc(
+                (base + 3 * PAGE) as *const _,
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        assert_eq!(p1.0, base);
+        assert_eq!(p2.0, base + 3 * PAGE);
+
+        for keep in [false, true] {
+            NO_RESET_IN_TEST.set(Some(keep));
+            let (prev, _) = writes(base, base + 4 * PAGE, false).expect("watched");
+
+            // Touch the last 4 KiB of `p1` and the very first 4 KiB of `p2`:
+            // physically adjacent across the `AllocationBase` boundary.
+            // SAFETY: committed pages inside our two reservations.
+            unsafe {
+                ((base + 3 * PAGE - KERNEL_PAGE) as *mut u8).write(1);
+                ((base + 3 * PAGE) as *mut u8).write(2);
+            }
+            let (now, after) = writes(base, base + 4 * PAGE, false).expect("watched");
+            let new: Vec<_> = after.into_iter().filter(|w| w.1 > prev).collect();
+            assert_eq!(new, [(base / PAGE + 2, now), (base / PAGE + 3, now)], "keep={keep}");
+
+            let (clean_at, clean) = writes(base, base + 4 * PAGE, false).expect("watched");
+            assert!(clean.into_iter().all(|w| w.1 <= now), "keep={keep}");
+
+            // Write only to `p1` page 0, then verify only page 0 reports dirty.
+            // SAFETY: committed page inside `p1`.
+            unsafe { (base as *mut u8).write(3) };
+            let (again, only_p1) = writes(base, base + 4 * PAGE, false).expect("watched");
+            let new: Vec<_> = only_p1.into_iter().filter(|w| w.1 > clean_at).collect();
+            assert_eq!(new, [(base / PAGE, again)], "keep={keep}");
+
+            // Exercise chunked fast-path prefix + cross-boundary fallback directly.
+            // SAFETY: committed pages in chunk 1 (`[0, 2)`) and both halves of chunk 2 (`[2, 4)`).
+            unsafe {
+                ((base + 8) as *mut u8).write(4);
+                ((base + 3 * PAGE - KERNEL_PAGE + 8) as *mut u8).write(5);
+                ((base + 3 * PAGE + 8) as *mut u8).write(6);
+            }
+            let first = base / PAGE;
+            let pages = kernel_written_with(first, first + 4, keep, Some(2)).expect("chunked watched");
+            assert_eq!(
+                pages,
+                [(first, 1), (first + 2, 1 << (PARTS - 1)), (first + 3, 1)],
+                "keep={keep}"
+            );
+            let after_reset = kernel_written_with(first, first + 4, keep, Some(2)).expect("chunked clean");
+            assert!(after_reset.is_empty(), "keep={keep}: {after_reset:?}");
+        }
+
+        // 2) Chunk-aligned boundary (2 + 2 pages with chunk = 2): fast path succeeds
+        //    without fallback, and `ResetWriteWatch` still must not cross `AllocationBase`.
+        let aligned = far(4 * PAGE);
+        // SAFETY: two adjacent 2-page write-watched reservations.
+        let a1 = AllocGuard(unsafe {
+            VirtualAlloc(
+                aligned as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        // SAFETY: second 2-page write-watched reservation.
+        let a2 = AllocGuard(unsafe {
+            VirtualAlloc(
+                (aligned + 2 * PAGE) as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        assert_eq!(a1.0, aligned);
+        assert_eq!(a2.0, aligned + 2 * PAGE);
+
+        let a_first = aligned / PAGE;
+        for keep in [false, true] {
+            let _ = kernel_written_with(a_first, a_first + 4, keep, Some(2)).expect("aligned baseline");
+            // SAFETY: last 4 KiB of `a1` and first 4 KiB of `a2`, adjacent across the boundary.
+            unsafe {
+                ((aligned + 2 * PAGE - KERNEL_PAGE + 4) as *mut u8).write(7);
+                ((aligned + 2 * PAGE + 4) as *mut u8).write(8);
+            }
+            let pages = kernel_written_with(a_first, a_first + 4, keep, Some(2)).expect("aligned dirty");
+            assert_eq!(
+                pages,
+                [(a_first + 1, 1 << (PARTS - 1)), (a_first + 2, 1)],
+                "aligned keep={keep}"
+            );
+            let clean = kernel_written_with(a_first, a_first + 4, keep, Some(2)).expect("aligned clean");
+            assert!(clean.is_empty(), "aligned keep={keep}: {clean:?}");
+        }
+    }
+
+    #[test]
+    fn spanning_partial_reserve_and_commit_write_watch_reservations_works() {
+        let base = far(4 * PAGE);
+        // Reserve 2 pages with MEM_WRITE_WATCH, commit only page 0 so the reservation
+        // contains distinct MEM_COMMIT and MEM_RESERVE regions sharing one AllocationBase.
+        // SAFETY: fresh write-watched reservation in our cell.
+        let p1 = AllocGuard(unsafe {
+            VirtualAlloc(base as *const _, 2 * PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize);
+        assert_eq!(p1.0, base);
+        // SAFETY: commit page 0 inside `p1`.
+        let committed = unsafe { VirtualAlloc(base as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(committed, base);
+
+        // SAFETY: second adjacent write-watched reservation.
+        let p2 = AllocGuard(unsafe {
+            VirtualAlloc(
+                (base + 2 * PAGE) as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        assert_eq!(p2.0, base + 2 * PAGE);
+
+        let (none, _) = writes(base, base + 4 * PAGE, false).expect("partial commit watched");
+        // SAFETY: committed pages in `p1` (page 0) and `p2` (page 1).
+        unsafe {
+            ((base + 16) as *mut u8).write(1);
+            ((base + 3 * PAGE + 16) as *mut u8).write(2);
+        }
+        let (now, after) = writes(base, base + 4 * PAGE, false).expect("partial commit dirty");
+        let new: Vec<_> = after.into_iter().filter(|w| w.1 > none).collect();
+        assert_eq!(new, [(base / PAGE, now), (base / PAGE + 3, now)]);
+
+        let (_, clean) = writes(base, base + 4 * PAGE, false).expect("partial commit clean");
+        assert!(clean.into_iter().all(|w| w.1 <= now));
+    }
+
+    #[test]
+    fn spanning_mixed_or_incomplete_ranges_refuses_without_clearing_watched_bits() {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_RESERVE_PLACEHOLDER, MapViewOfFileEx, PAGE_NOACCESS, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let _guard = ResetGuard;
+
+        // 1) MEM_WRITE_WATCH + ordinary MEM_PRIVATE (both orders, keep=false/true, chunked/unchunked).
+        for watched_first in [true, false] {
+            let base = far(4 * PAGE);
+            let (f1, f2) = if watched_first {
+                (MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, MEM_RESERVE | MEM_COMMIT)
+            } else {
+                (MEM_RESERVE | MEM_COMMIT, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH)
+            };
+            // SAFETY: two adjacent reservations, one write-watched and one ordinary MEM_PRIVATE.
+            let p1 = AllocGuard(unsafe { VirtualAlloc(base as *const _, 2 * PAGE, f1, PAGE_READWRITE) } as usize);
+            // SAFETY: second adjacent reservation.
+            let p2 = AllocGuard(unsafe {
+                VirtualAlloc((base + 2 * PAGE) as *const _, 2 * PAGE, f2, PAGE_READWRITE)
+            } as usize);
+            assert_eq!(p1.0, base);
+            assert_eq!(p2.0, base + 2 * PAGE);
+
+            let watched_base = if watched_first { p1.0 } else { p2.0 };
+            for (keep, chunk) in [(false, None), (true, None), (false, Some(2)), (true, Some(2))] {
+                NO_RESET_IN_TEST.set(Some(keep));
+                let (none, _) = writes(watched_base, watched_base + 2 * PAGE, false).expect("watched");
+                // SAFETY: committed write-watched page.
+                unsafe { ((watched_base + PAGE + 16) as *mut u8).write(1) };
+
+                assert!(writes(base, base + 4 * PAGE, false).is_none());
+                assert!(writes(base, base + 4 * PAGE, true).is_none());
+                assert!(kernel_written_with(base / PAGE, base / PAGE + 4, keep, chunk).is_none());
+
+                let (now, after) = writes(watched_base, watched_base + 2 * PAGE, false).expect("watched");
+                let new: Vec<_> = after.into_iter().filter(|w| w.1 > none).collect();
+                assert_eq!(new, [(watched_base / PAGE + 1, now)], "keep={keep}, chunk={chunk:?}");
+            }
+        }
+
+        // 2) MEM_WRITE_WATCH + unmapped MEM_RESERVE_PLACEHOLDER.
+        {
+            let base = far(4 * PAGE);
+            // SAFETY: write-watched reservation followed by an unmapped placeholder.
+            let p = AllocGuard(unsafe {
+                VirtualAlloc(
+                    base as *const _,
+                    2 * PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize);
+            // SAFETY: unmapped placeholder adjacent to `p`.
+            let ph = AllocGuard(unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    (base + 2 * PAGE) as *const _,
+                    2 * PAGE,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } as usize);
+            assert_eq!(p.0, base);
+            assert_eq!(ph.0, base + 2 * PAGE);
+
+            let (none, _) = writes(p.0, p.0 + 2 * PAGE, false).expect("watched");
+            // SAFETY: committed write-watched page.
+            unsafe { ((p.0 + 8) as *mut u8).write(1) };
+            assert!(kernel_written_with(base / PAGE, base / PAGE + 4, false, Some(2)).is_none());
+
+            let (now, after) = writes(p.0, p.0 + 2 * PAGE, false).expect("watched");
+            let new: Vec<_> = after.into_iter().filter(|w| w.1 > none).collect();
+            assert_eq!(new, [(p.0 / PAGE, now)]);
+        }
+
+        // 3) MEM_WRITE_WATCH + MEM_FREE hole + MEM_WRITE_WATCH.
+        {
+            let base = far(4 * PAGE);
+            // SAFETY: two write-watched reservations separated by a 1-page MEM_FREE hole.
+            let p1 = AllocGuard(unsafe {
+                VirtualAlloc(
+                    base as *const _,
+                    2 * PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize);
+            // SAFETY: second reservation leaving `[base + 2*PAGE, base + 3*PAGE)` free.
+            let p2 = AllocGuard(unsafe {
+                VirtualAlloc(
+                    (base + 3 * PAGE) as *const _,
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize);
+            assert_eq!(p1.0, base);
+            assert_eq!(p2.0, base + 3 * PAGE);
+
+            let (none, _) = writes(p1.0, p1.0 + 2 * PAGE, false).expect("watched");
+            // SAFETY: committed write-watched page.
+            unsafe { ((p1.0 + PAGE + 8) as *mut u8).write(1) };
+            assert!(kernel_written_with(base / PAGE, base / PAGE + 4, false, Some(2)).is_none());
+
+            let (now, after) = writes(p1.0, p1.0 + 2 * PAGE, false).expect("watched");
+            let new: Vec<_> = after.into_iter().filter(|w| w.1 > none).collect();
+            assert_eq!(new, [(p1.0 / PAGE + 1, now)]);
+        }
+
+        // 4) MEM_WRITE_WATCH + MEM_MAPPED view (both orders, keep=false/true, chunked/unchunked).
+        for watched_first in [true, false] {
+            let base = far(4 * PAGE);
+            let (watch_at, view_at) = if watched_first {
+                (base, base + 2 * PAGE)
+            } else {
+                (base + 2 * PAGE, base)
+            };
+            // SAFETY: write-watched reservation in our cell.
+            let p = AllocGuard(unsafe {
+                VirtualAlloc(
+                    watch_at as *const _,
+                    2 * PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize);
+            assert_eq!(p.0, watch_at);
+            // SAFETY: pagefile section mapped adjacent to `p`.
+            let view = unsafe {
+                let section = CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    (2 * PAGE) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let mapped = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE, view_at as *const _).Value as usize;
+                ViewGuard {
+                    section,
+                    view: mapped,
+                    len: 2 * PAGE,
+                }
+            };
+            assert_eq!(view.view, view_at);
+
+            for (keep, chunk) in [(false, None), (true, None), (false, Some(2)), (true, Some(2))] {
+                let (none, _) = writes(p.0, p.0 + 2 * PAGE, false).expect("watched");
+                // SAFETY: committed write-watched page.
+                unsafe { ((p.0 + PAGE + 8) as *mut u8).write(1) };
+
+                assert!(
+                    kernel_written_with(base / PAGE, base / PAGE + 4, keep, chunk).is_none(),
+                    "watched_first={watched_first}, keep={keep}, chunk={chunk:?}"
+                );
+
+                let (now, after) = writes(p.0, p.0 + 2 * PAGE, false).expect("watched");
+                let new: Vec<_> = after.into_iter().filter(|w| w.1 > none).collect();
+                assert_eq!(new, [(p.0 / PAGE + 1, now)]);
+            }
+        }
+    }
+
+    #[test]
+    fn ask_ahead_and_ask_once_handle_adjacent_and_mixed_reservations() {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFileEx,
+        };
+
+        struct AskOnceGuard;
+        impl Drop for AskOnceGuard {
+            fn drop(&mut self) {
+                ask_once_end();
+            }
+        }
+
+        let _one = one_submission();
+        let _end = AskOnceGuard;
+
+        // 1) Adjacent MEM_WRITE_WATCH reservations are coalesced into `Journal::ahead`.
+        let base = far(8 * PAGE);
+        // SAFETY: two adjacent write-watched reservations in our cell.
+        let p1 = AllocGuard(unsafe {
+            VirtualAlloc(
+                base as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        // SAFETY: second adjacent write-watched reservation.
+        let p2 = AllocGuard(unsafe {
+            VirtualAlloc(
+                (base + 2 * PAGE) as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        assert_eq!(p1.0, base);
+        assert_eq!(p2.0, base + 2 * PAGE);
+
+        let (none, _) = writes(base, base + 4 * PAGE, false).expect("watched baseline");
+        // SAFETY: committed pages in both write-watched reservations.
+        unsafe {
+            ((base + 8) as *mut u8).write(1);
+            ((base + 3 * PAGE + 8) as *mut u8).write(2);
+        }
+        ask_ahead(&[(p1.0, p1.0 + 2 * PAGE), (p2.0, p2.0 + 2 * PAGE)]);
+        let (asked1, w1) = asked(p1.0, p1.0 + 2 * PAGE).expect("coalesced into ahead");
+        let (asked2, w2) = asked(p2.0, p2.0 + 2 * PAGE).expect("coalesced into ahead");
+        assert_eq!(asked1, asked2);
+        assert!(w1.iter().any(|&(pg, at)| pg == base / PAGE && at > none));
+        assert!(w2.iter().any(|&(pg, at)| pg == base / PAGE + 3 && at > none));
+        ask_ahead_done();
+
+        // 2) Mixed range (write-watched + mapped view + ordinary private) within AHEAD_GAP:
+        //    `ask_once` must NOT poison `Journal::ahead` for the view or plain reservation.
+        let view_at = base + 4 * PAGE;
+        let plain_at = base + 6 * PAGE;
+        // SAFETY: mapped view adjacent to `p2`.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * PAGE) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let mapped = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE, view_at as *const _).Value as usize;
+            ViewGuard {
+                section,
+                view: mapped,
+                len: 2 * PAGE,
+            }
+        };
+        assert_eq!(view.view, view_at);
+        // SAFETY: ordinary MEM_PRIVATE reservation adjacent to `view`.
+        let plain = AllocGuard(unsafe {
+            VirtualAlloc(
+                plain_at as *const _,
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize);
+        assert_eq!(plain.0, plain_at);
+
+        // Guard the view once first so subsequent writes are tracked by the guard bits.
+        let (view_before, _) = writes(view.view, view.view + 2 * PAGE, true).expect("view baseline");
+        // SAFETY: write to watched `p1`, guarded `view`, and ordinary `plain`.
+        unsafe {
+            ((p1.0 + PAGE + 8) as *mut u8).write(3);
+            ((view.view + 8) as *mut u8).write(4);
+            ((plain.0 + 8) as *mut u8).write(5);
+        }
+        ask_once(&[
+            (p1.0, p1.0 + 2 * PAGE),
+            (view.view, view.view + 2 * PAGE),
+            (plain.0, plain.0 + 2 * PAGE),
+        ]);
+        assert!(asked(view.view, view.view + 2 * PAGE).is_none());
+        assert!(asked(plain.0, plain.0 + 2 * PAGE).is_none());
+        assert!(writes(plain.0, plain.0 + 2 * PAGE, true).is_none());
+
+        let (p1_now, p1_written) = writes(p1.0, p1.0 + 2 * PAGE, false).expect("watched");
+        assert!(p1_written.iter().any(|&(pg, at)| pg == p1.0 / PAGE + 1 && at == p1_now));
+
+        let (view_now, view_written) = writes(view.view, view.view + 2 * PAGE, true).expect("view");
+        assert!(view_written.iter().any(|&(pg, at)| pg == view.view / PAGE && at > view_before && at <= view_now));
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

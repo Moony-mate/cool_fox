@@ -1418,6 +1418,134 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
 }
 
+/// Host copies made again elsewhere to empty their block ([`compact`]), and
+/// their bytes, since the start.
+#[cfg(windows)]
+pub(crate) static COMPACTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// While the card is over its budget, the texture blocks with the least in
+/// them are emptied and given back (`crate::pool::drain_blocks`): on an 8 GB
+/// card a world's textures lay thinly over 2.7 GB of blocks with 1.0 GB free
+/// inside them, the card was full, and the driver ran out of memory for its
+/// page tables. With this the blocks came down to 2.0 GB with 0.2 to 0.45 GB
+/// free and 192 blocks (768 MB) went back in the first minute (run cp11,
+/// RTX 5060, 4 MiB blocks). It costs uploads: the copies made again took
+/// about 10 ms of a frame's preparing in two pairs of runs (115 against
+/// 82 ms with 4 MiB blocks, 91 against 81 with 16 MiB), and the driver's
+/// failures on a full card came with it as without. So it is off unless
+/// asked for.
+///
+/// The host copies in those blocks of placed textures the title fills are
+/// let go as [`want_level`] lets go of one with too few levels: the texture
+/// pass makes a new copy where there is room, fills it from title memory,
+/// and flips the slots that show the texture to it when that upload has run
+/// (`crate::descriptor::host::moved`); they show the old copy until then, and
+/// the old one goes when nothing shows it. Blocks that hold a copy that does
+/// not move (of a texture object, one the host wrote, one with a twin) are
+/// left alone. Twice a second, at most `MOVED` bytes of copies each time.
+/// `VICTORY_TEXTURE_COMPACT=1`: on.
+#[cfg(windows)]
+pub(crate) fn compact() {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// Bytes of copies let go at a time.
+    const MOVED: u64 = 24 << 20;
+    /// Bytes of blocks being emptied at a time, and the free bytes in the
+    /// blocks in use under which none is begun.
+    const AT_A_TIME: u64 = 128 << 20;
+    const WORTH_IT: u64 = 192 << 20;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COMPACT").is_some_and(|v| v != "0")) {
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now + 500, Relaxed);
+    let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return;
+    };
+    if used <= budget {
+        crate::pool::drain_stop();
+        return;
+    }
+    // (Copied out: nothing of ours is locked under the table's lock. A placed
+    // texture's resource stays for the run.)
+    let placed: Vec<(u64, [u32; 14], usize)> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&(address, desc), &at)| (address, desc, at))
+        .collect();
+    // The blocks that hold a copy that does not move, looked up every two
+    // seconds.
+    static PINNED: std::sync::Mutex<(u64, Option<std::collections::HashSet<usize>>)> = std::sync::Mutex::new((0, None));
+    let pinned = {
+        let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        if now >= pinned.0 || pinned.1.is_none() {
+            let moves: std::collections::HashSet<usize> = placed.iter().map(|p| p.2).collect();
+            let mut set = std::collections::HashSet::new();
+            // (Under the table's lock: a texture leaves it before it is freed.)
+            let all = textures();
+            for &at in all.iter() {
+                // SAFETY: in the table, whose lock is held.
+                let r = unsafe { &*(at as *const Resource) };
+                if r.host.used.load(Relaxed) == 0 {
+                    continue;
+                }
+                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Some((host, twin)) = made.as_ref() else { continue };
+                if (twin.is_some() || !fills(&r.desc) || crate::texture::host_wrote(at) || !moves.contains(&at))
+                    && let Some(block) = crate::pool::block_of(&host.texture)
+                {
+                    set.insert(block);
+                }
+            }
+            drop(all);
+            *pinned = (now + 2000, Some(set));
+        }
+        pinned.1.clone().unwrap_or_default()
+    };
+    let blocks = crate::pool::drain_blocks(AT_A_TIME, WORTH_IT, &pinned);
+    if blocks.is_empty() {
+        return;
+    }
+    let mut moved = 0u64;
+    for (address, desc, at) in placed {
+        if moved >= MOVED {
+            break;
+        }
+        // SAFETY: kept for the run.
+        let r = unsafe { &*(at as *const Resource) };
+        if r.host.used.load(Relaxed) == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        if twin.is_some() || !crate::pool::block_of(&host.texture).is_some_and(|b| blocks.contains(&b)) {
+            continue;
+        }
+        moved += host.bytes;
+        COMPACTED[0].fetch_add(1, Relaxed);
+        COMPACTED[1].fetch_add(host.bytes, Relaxed);
+        // Under the lock, as in `let_go_idle`.
+        crate::texture::unstage(at as This);
+        if let Some(old) = made.take() {
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        drop(made);
+        // The slots that show it are looked at again, and flipped to the new copy.
+        if let Some(len) = placed_bytes(&desc) {
+            crate::descriptor::host::moved(address as usize, len as usize);
+        }
+    }
+}
+
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
 /// their bytes; made again after that and their bytes; and host copies made

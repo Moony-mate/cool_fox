@@ -824,6 +824,32 @@ pub(crate) fn page_written(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
+/// Title memory whose placed textures' host copies were let go to be made
+/// again in another block (`crate::resource::compact`), until a texture pass
+/// takes the ranges ([`moved`]).
+static MOVED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The slots (heap, index) that still show such a copy: the pass makes the
+/// new one, uploads it, and flips the slot to it when the upload has run, as
+/// for a slot that shows the texture by another view
+/// (`HostHeap::texture_slot_shows_other`). Left to itself a slot made from
+/// the same view kept the old copy for good, and with it the block.
+static MOVED_SLOTS: Mutex<Option<std::collections::HashSet<(usize, u32)>>> = Mutex::new(None);
+
+/// The slots (heap, index) with a flip recorded to the new copy of such a
+/// texture: [`HostHeap::texture_slots_flip`] leaves a slot that shows the
+/// flip's view as it is, and such a slot does, from the old copy.
+static MOVED_FLIPS: Mutex<Option<std::collections::HashSet<(usize, u32)>>> = Mutex::new(None);
+
+/// The host copy of the placed texture in title memory `[at, at + len)` was
+/// let go to be made again elsewhere ([`MOVED`]).
+pub(crate) fn moved(at: usize, len: usize) {
+    let mut ranges = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if ranges.len() < 1 << 16 {
+        ranges.push((at as u64, at.saturating_add(len) as u64));
+    }
+}
+
 /// Title memory the runtime mapped, unmapped or is about to write since a
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -2009,6 +2035,27 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        // The slots of copies let go to empty their block ([`moved`]): due,
+        // and flipped to the new copy when it is filled.
+        let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !moved.is_empty() {
+            let mut slots: Vec<u32> = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                moved.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            let heap = std::ptr::from_ref(self) as usize;
+            MOVED_SLOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .extend(slots.iter().map(|&slot| (heap, slot)));
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &slots {
+                textures.changed(slot, frame, frame + 1);
+            }
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
@@ -2317,6 +2364,24 @@ impl HostHeap {
 
     /// Whether host slot `index` shows the placed texture the title's record
     /// at `handle` views, by an earlier view of it.
+    /// Whether slot `index` still shows a host copy that was let go to be
+    /// made again elsewhere ([`MOVED_SLOTS`]).
+    pub(crate) fn texture_slot_moved(&self, index: u32) -> bool {
+        let slots = MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.as_ref().is_some_and(|s| s.contains(&(std::ptr::from_ref(self) as usize, index)))
+    }
+
+    /// A flip of slot `index` to the new copy was recorded: it is no longer
+    /// [`Self::texture_slot_moved`], and its flip is made although the slot
+    /// shows that very view ([`MOVED_FLIPS`]).
+    pub(crate) fn texture_slot_moved_done(&self, index: u32) {
+        let slot = (std::ptr::from_ref(self) as usize, index);
+        if let Some(slots) = MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            slots.remove(&slot);
+        }
+        MOVED_FLIPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
+    }
+
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
         let key = record_key(handle);
         let Some(shown) = self.made.get(index) else {
@@ -2576,12 +2641,20 @@ impl HostHeap {
         };
         let mut flipped = 0;
         let mut late_flipped = 0;
+        let own_heap = std::ptr::from_ref(self) as usize;
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            // (One that shows the view from a copy let go to empty its
+            // block is made again all the same: from the new copy.)
+            let moved = MOVED_FLIPS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .is_some_and(|m| m.remove(&(own_heap, f.index)));
+            if shown == f.key && !moved {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.

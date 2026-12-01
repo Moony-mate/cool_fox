@@ -511,6 +511,43 @@ fn card_size_eligible(size: u64, len: u64, least: u64) -> bool {
     len >= least && size < 1 << 30
 }
 
+/// Whether a title buffer's copy goes to the card's memory although the card
+/// is over the line the others stop at, while the copies made stay within
+/// their limit ([`card_limits`]' second number;
+/// `VICTORY_CARD_BUFFERS_OVER_LINE=0`: turned down there, as before).
+///
+/// The copies are asked for in the world's first frame, with its render
+/// targets and the textures' burst, and one turned down stays in the PC's
+/// memory for the run: what shaders write there is looked for by the CPU and
+/// copied back. Which of them came under the line was a matter of
+/// microseconds, and it made the frame: of 23 runs of the same scene (RTX
+/// 5060 8 GB, a budget of 4,483 MB, 5.6 GB in use), the 14 with 14 to 24 MB
+/// of buffers turned down copied 2.3 to 2.5 MB a frame back and ran at 73 to
+/// 100 ms; the 6 with 147 to 312 MB turned down (a 50 MB and a 46 MB buffer
+/// among them) copied 4.3 to 32 MB back and ran at 88 to 168 ms. All their
+/// copies together are 526 MB, which the good runs had on the card too.
+fn card_whatever_the_use(size: u64, most: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS_OVER_LINE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let over = CARD_BYTES[0].load(Ordering::Relaxed) + size <= most;
+    if over {
+        let n = CARD_OVER_LINE[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = CARD_OVER_LINE[1].fetch_add(size, Ordering::Relaxed) + size;
+        if n == 1 || n.is_power_of_two() {
+            tracing::info!(
+                "card copies of title buffers made with the card over its line (VICTORY_CARD_BUFFERS_OVER_LINE=0: turned down): {n} so far, {} MB",
+                bytes >> 20
+            );
+        }
+    }
+    over
+}
+
+/// Copies made by [`card_whatever_the_use`] since the start, and their bytes.
+static CARD_OVER_LINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn card_room_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if !cards() {
         return None;
@@ -534,6 +571,7 @@ fn card_room_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
+        && !card_whatever_the_use(size, most)
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
