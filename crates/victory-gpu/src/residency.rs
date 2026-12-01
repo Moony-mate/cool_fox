@@ -114,6 +114,11 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || (!bake && critical_pressure()) {
         return false;
     }
+    // Under host memory pressure no new staging blocks outside the bake:
+    // they are the PC's memory, which is what ran out (#150).
+    if pressured() && !bake {
+        return false;
+    }
     has_growth_reserve(sample_commit(now), bake)
 }
 

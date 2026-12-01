@@ -11,6 +11,8 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+#[cfg(windows)]
+pub mod cpus;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -63,6 +65,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(media::module());
     #[cfg(windows)]
     all.push(dstorage::module());
+    #[cfg(windows)]
+    all.push(cpus::module());
     #[cfg(windows)]
     all.push(files::module());
     #[cfg(windows)]

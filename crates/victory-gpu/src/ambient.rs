@@ -280,6 +280,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Wine's compiler lacks).
         c = any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
+#ifdef CLEAN
+        c = min(c, float3(30.0, 30.0, 30.0));
+#endif
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
@@ -295,7 +298,11 @@ void mean() {
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     float share = (jump > 0.0 && max(a / b, b / a) > jump) ? 1.0 : follow;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, share) : now, 1.0);
+    float3 updated = was.a > 0.0 ? lerp(was.rgb, now, share) : now;
+#ifdef CLEAN
+    updated = min(updated, 2.0);
+#endif
+    cells[CELLS] = float4(updated, 1.0);
 }
 #endif
 
@@ -363,6 +370,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
         float far = float(at.z) / float(d);
         cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     }
+#ifdef CLEAN
+    cap = min(cap, 0.5);
+#endif
     float3 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches floating in the room (tested as in `keep`).
@@ -385,7 +395,11 @@ void clear_march(uint3 at : SV_DispatchThreadID) {
     float4 c = marched[at.xy];
     // (NaN or infinity: tested as in `keep`.)
     if (any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u)) { marched[at.xy] = float4(0.0, 0.0, 0.0, c.a); return; }
+#ifdef CLEAN
+    float cap = air * (constant > 0.0 ? constant : dot(cells[CELLS].rgb, LUMA));
+#else
     float cap = air * dot(cells[CELLS].rgb, LUMA);
+#endif
     float has = dot(c.rgb, LUMA);
     if (has > cap) marched[at.xy] = float4(c.rgb * (cap / has), c.a);
 }
@@ -472,7 +486,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+#ifdef CLEAN
+    // Without ray tracing, CS_ScreenProbes_TemporalResolve leaves stale probe
+    // tiles (16x16 blocks) where probes got no hits, and `max` keeps them:
+    // the mosaic on faces and hair (#151). Near surfaces take `found`; past
+    // 100 m `was` comes back, fully by 250 m, for the sky's light.
+    float sky = saturate((c.z - 100.0) / 150.0);
+    light[p] = pack(lerp(found, max(was, found), sky));
+#else
     light[p] = pack(max(was, found));
+#endif
 }
 #endif
 "#;
@@ -500,10 +523,19 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// `VICTORY_AMBIENT_CLEAN=1`: the passes' clamps and the near-surface probe
+/// fix of #151 (by NoLogicAlan): stale probe tiles on faces and hair give way
+/// to the estimate, and very bright cells, air and lamps are capped. Opt-in
+/// until shown not to darken rooms that are right as they are.
+fn clean() -> &'static str {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1")) { "#define CLEAN\n" } else { "" }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{}{SOURCE}", clean()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -795,7 +827,17 @@ mod tests {
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
         // (Made only with its switch on, so compiled here by itself.)
-        crate::host::compile(&format!("#define MARCH\n{SOURCE}"), s!("clear_march"), s!("cs_5_1")).expect("the march clamp");
+        crate::host::compile(&format!("#define MARCH\n#define CLEAN\n{SOURCE}"), s!("clear_march"), s!("cs_5_1")).expect("the march clamp");
+        // `VICTORY_AMBIENT_CLEAN=1`'s forms of every pass.
+        for (part, entry) in [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("AIR", s!("clear_air")),
+            ("MARCH", s!("clear_march")),
+            ("RAISE", s!("raise")),
+        ] {
+            crate::host::compile(&format!("#define {part}\n#define CLEAN\n{SOURCE}"), entry, s!("cs_5_1")).expect(part);
+        }
     }
 
     /// Run explicitly with diagnostics, VICTORY_D3D12_DEBUG=1,

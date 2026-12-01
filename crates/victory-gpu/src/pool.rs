@@ -135,7 +135,7 @@ fn staging_spares_for(limit: usize, limited_ram: bool, pressure: bool, critical:
     } else if limited_ram {
         limit.min(1).min(cap)
     } else {
-        limit.min(cap)
+        STAGING_KEPT.min(limit).min(cap)
     }
 }
 

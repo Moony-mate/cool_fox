@@ -414,6 +414,22 @@ fn windows() -> bool {
 /// were missing for runs of frames while the camera moved (runs pop-5,
 /// pop-11 to pop-13), and with ports 1 and 5 off they were not (pop-10;
 /// POPIN.md).
+/// `VICTORY_SKIP_DRAWS=1`: every draw is made ready as always (translated,
+/// bound, its data copied) but not sent to the card; compute still runs, as
+/// the title reads some of it back. The frame rate is then what the CPU's
+/// side allows, the title's and ours: the most a faster card could give.
+/// For measuring only: the picture is gone.
+pub(crate) fn skip_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_DRAWS").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("VICTORY_SKIP_DRAWS=1: no draw reaches the card (measuring the CPU's side)");
+        }
+        on
+    })
+}
+
 fn in_place_order() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
 }
@@ -3937,7 +3953,10 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    if !skip_draws() {
+                        // SAFETY: as above.
+                        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4507,10 +4526,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            if !skip_draws() {
+                // SAFETY: as above.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4611,10 +4633,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            if !skip_draws() {
+                // SAFETY: as above.
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4924,16 +4949,19 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
-        unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+        if !(skip_draws() && kind != DISPATCH) {
+            // SAFETY: as above.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+        }
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

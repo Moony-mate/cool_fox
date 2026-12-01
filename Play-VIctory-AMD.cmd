@@ -54,7 +54,19 @@ rem ~6 ms on an RTX 5070 Ti, but on AMD every indirect execution is clamped afte
 rem each shader write before it, and outdoors the frame rate doubled without it:
 rem RX 9070 XT 8-10 -> 20-21 fps (#180), RX 7800 XT 5-7 -> 16 (#181),
 rem RX 7900 XTX 7-12 -> ~12 (#171). set VICTORY_PORT_CONSTANTS=1 to compare.
-if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"
+rem But with port 1 off, the copies come back to the CPU: on 8 cores or fewer
+rem (16 threads) that costs more than it saves (RX 7800 XT + 5700X3D: 16.2 -> 14.4
+rem fps, #180). There, port 1 stays on and its clamps run in a batch after the
+rem last buffer-writing shader instead of one by one (GPU 42.6 -> 26 ms, 16.8 ->
+rem 18-19 fps, #180), which is what made port 1 slow on AMD.
+if not defined VICTORY_PORT_CONSTANTS (
+  if %NUMBER_OF_PROCESSORS% LEQ 16 (
+    set "VICTORY_PORT_CONSTANTS=1"
+    if not defined VICTORY_PORT_CONSTANTS_ORDER_ALONE set "VICTORY_PORT_CONSTANTS_ORDER_ALONE=0"
+  ) else (
+    set "VICTORY_PORT_CONSTANTS=0"
+  )
+)
 rem Port 5: constant buffers read as raw bytes (~4.7 ms, ~22k fills eliminated).
 if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=1"
 rem Port 6: write-guard lock shared by faults and refreshes (~2 ms saved).

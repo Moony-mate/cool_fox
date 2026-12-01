@@ -79,6 +79,10 @@ validate_*.txt
 *.swp
 Thumbs.db
 .DS_Store
+.direnv/
+# `nix build` / `nix develop` result symlinks
+/result
+/result-*
 
 # Play-session logs written by the Play-VIctory*.cmd launchers
 /logs/

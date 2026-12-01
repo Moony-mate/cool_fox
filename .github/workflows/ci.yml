@@ -32,6 +32,25 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+  # The flake's dev shell and the portable crates through it: keeps the NixOS
+  # instructions honest and catches a stale flake.lock.
+  nix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            extra-substituters = https://nix-community.cachix.org
+            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+      - name: Dev shell and platform-independent tests
+        run: >-
+          nix develop --command cargo test --locked
+          -p victory-core -p victory-formats -p victory-pipeline
+          -p victory-shader -p victory-game -p xtask
+
   # The crates that do not need Windows or D3D12, tested on Linux: a quicker
   # signal, and a check that they stay portable. victory-pe is left out
   # because its tests parse their own test executable as a PE image.

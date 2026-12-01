@@ -75,7 +75,7 @@ gh attestation verify .\cool_fox-windows-x64.zip -R DoubleGhosty/cool_fox
   - Every launcher holds the game's 30 s watchdog (`VICTORY_POKE`) so slow first frames don't end the run.
 - **Renderer Ports (Performance):**
   - `VICTORY_PORT_GUARD=1` and `VICTORY_PORT_JOURNAL=1` now enabled by default in launchers: write-guard lock sharing and journal splitting save 2–5 ms per frame on all tested GPUs.
-  - `VICTORY_PORT_CBV=1` (port 5) is on in `Play-VIctory-AMD.cmd` and opt-in elsewhere. `VICTORY_PORT_CONSTANTS=1` (port 1) is opt-in everywhere: on AMD cards it halves the frame rate outdoors (#180, #181, #171).
+  - `VICTORY_PORT_CBV=1` (port 5) is on in `Play-VIctory-AMD.cmd` and opt-in elsewhere. `VICTORY_PORT_CONSTANTS=1` (port 1) is opt-in everywhere except `Play-VIctory-AMD.cmd` on CPUs of 16 threads or fewer, where it is on with its clamps batched (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`): with clamps one by one it halves AMD frame rates outdoors (#180, #181, #171), and with port 1 off an 8-core CPU loses more on copies than the card gains (#180).
   - `VICTORY_LEVELS_ON_DEMAND=1` enabled by default: card memory allocated only for texture mip levels the title holds, saving up to 3 GB of VRAM.
 
 ---
@@ -95,6 +95,9 @@ git clone https://github.com/DoubleGhosty/cool_fox.git
 cd cool_fox
 cargo build --release --locked -p victory
 ```
+
+On Linux (including NixOS), victory is cross-built with `cargo xwin` and run under
+Proton or Wine; see [docs/linux.md](docs/linux.md).
 
 On **Windows 10**, build with the D3D12 Agility SDK instead. Windows 10's own D3D12 has
 no shader model 6.6 bindless heaps, and root signatures then fail with `0x80070057`:
@@ -154,6 +157,19 @@ For 4 GB VRAM GPUs or low-memory systems:
 | `Play-VIctory-16GB.cmd` | NVIDIA or AMD, 16 GB+ | 6, 7 on; 1, 5 opt-in | Series X, native 4K output, 2 GB card buffers, async texture streaming; threads follow the CPU (was `Play-VIctory-RTX5070Ti.cmd`) |
 | `scripts\play.ps1` | Diagnostics | 6, 7 on; `-Safe` disables | Full logging; `-RayTracing` for RT |
 
+For an experimental performance comparison on Windows, run `.\Play-VIctory.cmd fast`.
+This enables consecutive GPU page mappings, threaded list translation, joined submissions,
+in-place constants, raw constant buffers and pipeline recording. It uses the scene-dependent
+indirect lighting estimate (`VICTORY_AMBIENT=0.8`) in place of the default's constant fill.
+It can tint paper or cloth purple; a useful comparison is the same object from the same angle.
+To compare lighting without changing the other fast settings, set
+`$env:VICTORY_AMBIENT = 'constant:0.8'` and rerun the same scene. The ordinary launcher and
+`pareto-residency` keep their previous settings. Some titles or drivers can lose geometry
+with the fast paths. Both commands default to Series X. To compare the same settings on
+Series S, set `$env:VICTORY_CONSOLE = 'series-s'` in PowerShell; set it back to `series-x`
+to return. Each `VICTORY_*` setting can still be overridden individually. In a rendering
+report, include the console, launcher argument and any overrides.
+
 Each `Play-VIctory*.cmd` launcher writes the session's log to
 `logs\session-<date>-<time>.log` beside it (the newest 20 are kept) and says
 where at startup; set `VICTORY_LOG_FILE` to log somewhere else. Attach that
@@ -192,7 +208,7 @@ Each renderer port eliminates a class of per-frame CPU work. "Default" is what t
 
 | Port | Switch | What it does | Saving | Default |
 |---|---|---|---|---|
-| 1 | `VICTORY_PORT_CONSTANTS=1` | Title's 174 MB constants heap read in place by the card; no uploads or fills | ~6 ms on an RTX 5070 Ti; on AMD it halves the frame rate outdoors (#180) | Off everywhere (8 GB NVIDIA: C++ exception #15; AMD: #180) |
+| 1 | `VICTORY_PORT_CONSTANTS=1` | Title's 174 MB constants heap read in place by the card; no uploads or fills | ~6 ms on an RTX 5070 Ti; on AMD it halves the frame rate outdoors (#180) | Off, except the AMD launcher on ≤16 threads with batched clamps (8 GB NVIDIA: C++ exception #15; AMD: #180) |
 | 5 | `VICTORY_PORT_CBV=1` | Constant buffers read as raw bytes; ~22,000 fills/frame eliminated | ~4.7 ms | On in `Play-VIctory-AMD.cmd`; off elsewhere (8 GB NVIDIA: dropped surfaces) |
 | 6 | `VICTORY_PORT_GUARD=1` | Write-guard lock shared by faults and refreshes, one claim per 64 KiB block | ~2 ms | **On** |
 | 7 | `VICTORY_PORT_JOURNAL=1` | Journal notes split into 64 parts with their own locks; heaps synced at submit | ~1–3 ms | **On** |

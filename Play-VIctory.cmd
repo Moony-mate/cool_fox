@@ -1,7 +1,14 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
-  echo Usage: Play-VIctory.cmd pareto-residency 1>&2
+if not "%~2"=="" goto :usage
+if not "%~1"=="" if /i not "%~1"=="pareto-residency" if /i not "%~1"=="fast" goto :usage
+if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
+if /i "%VICTORY_CONSOLE%"=="series-s" (
+  set "_console=series-s"
+) else if /i "%VICTORY_CONSOLE%"=="series-x" (
+  set "_console=series-x"
+) else (
+  echo VICTORY_CONSOLE must be series-s or series-x. 1>&2
   exit /b 2
 )
 rem The title's folder: VICTORY_GAME_DIR, else game_dir in victory.toml.
@@ -27,6 +34,15 @@ if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
   echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
   exit /b 2
+)
+if /i "%~1"=="fast" (
+  if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
+  if not defined VICTORY_ALIAS_COALESCE set "VICTORY_ALIAS_COALESCE=1"
+  if not defined VICTORY_THIN set "VICTORY_THIN=1"
+  if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
+  if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=1"
+  if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=1"
+  if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 )
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
@@ -77,5 +93,10 @@ rem Every session logs to logs\session-<date>-<time>.log (UTC) beside this
 rem launcher (victory.exe keeps the newest 20), so a run can be looked at after
 rem the window is closed. Set VICTORY_LOG_FILE or VICTORY_LOG_DIR to log elsewhere.
 if not defined VICTORY_LOG_FILE if not defined VICTORY_LOG_DIR set "VICTORY_LOG_DIR=%~dp0logs"
-"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
+echo VIctory console: %_console%
+"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %_console% --execute
 exit /b %errorlevel%
+
+:usage
+echo Usage: Play-VIctory.cmd [fast ^| pareto-residency] 1>&2
+exit /b 2
