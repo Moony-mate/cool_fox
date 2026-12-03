@@ -317,6 +317,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_KEYS_UNTIL=<file>` | no more of those keys once the file is there (a script makes it when the world draws: a run with nobody at the keyboard) |
 | `VICTORY_SAMPLER_ORDER=0` | static samplers in the order each process meets them; by default they are made in the order of `pipelines/static-samplers.txt`, so the driver's disk cache finds pipelines again across runs (from VIctory-NVIDIA) |
 | `VICTORY_SHARED_PRESSURE=0` | the card's share of the PC's memory (Task Manager's "Shared GPU memory", half the RAM) is not watched; by default memory pressure is on from 85 % of it (off under 75 %) and critical from 95 %, so spares, staging and texture prefetch shrink before every shared buffer is refused (#156, #206) |
+| `VICTORY_HOST_PRESSURE_TIERS=1` | opt-in: enables process `WorkingSetSize` / `PrivateUsage` thresholds and tighter WDDM shared-VRAM tiers (32 % / 26 % / 40 %) on 16–32 GB RAM hosts, flushing retired objects and empty pool blocks immediately under critical pressure |
 | `VICTORY_UNMAKE_TITLE_SLOTS=1` | opt-in: lets the idle texture sweep unmake cold title descriptor slots (`< count`) whose only remaining host reference keeps an idle texture pinned, so it can be evicted on the next pass |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |

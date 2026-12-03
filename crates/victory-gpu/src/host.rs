@@ -524,6 +524,9 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    if crate::residency::host_pressure_tiers() && crate::residency::critical_commit() {
+        bury(FINISHED.load(Ordering::Acquire));
+    }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -587,7 +590,12 @@ pub(crate) fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let lag = if crate::residency::host_pressure_tiers() && crate::residency::critical_commit() {
+        0
+    } else {
+        bury_lag()
+    };
+    let finished = finished.saturating_sub(lag);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
