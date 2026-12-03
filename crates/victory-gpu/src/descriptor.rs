@@ -712,6 +712,53 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Whether cold title descriptor-slot unmaking is enabled (`VICTORY_UNMAKE_TITLE_SLOTS=1`).
+#[cfg(windows)]
+pub(crate) fn unmake_title_slots() -> bool {
+    host::unmake_title_slots()
+}
+
+/// Number of title descriptor slots (`< count`) across all live view heaps
+/// currently retaining `raw` (`ID3D12Resource::as_raw()`).
+#[cfg(windows)]
+pub(crate) fn kept_title_slots_count(raw: usize) -> u32 {
+    if !unmake_title_slots() {
+        return 0;
+    }
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    heaps
+        .iter()
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
+        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .filter_map(|heap| heap.host.get()?.as_ref())
+        .map(|host| host.kept_title_slots_count(raw))
+        .sum()
+}
+
+/// Unmakes all title descriptor slots across all live view heaps retaining
+/// `raw` so [`crate::resource::let_go_idle`] can retire idle host textures
+/// (`VICTORY_UNMAKE_TITLE_SLOTS=1`; off unless asked for).
+#[cfg(windows)]
+pub(crate) fn unmake_kept_title_slots(raw: usize) -> usize {
+    if !unmake_title_slots() {
+        return 0;
+    }
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    heaps
+        .iter()
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
+        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .filter_map(|heap| heap.host.get()?.as_ref())
+        .map(|host| host.unmake_kept_title_slots(raw))
+        .sum()
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.

@@ -2720,8 +2720,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let take_if_idle = |made: &mut Option<Made>| {
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2736,6 +2735,41 @@ pub(crate) fn let_go_idle() {
             } else {
                 None
             }
+        };
+        let mut candidate: Option<(usize, u32)> = None;
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = take_if_idle(&mut made);
+            if taken.is_some() {
+                taken
+            } else {
+                if most != u64::MAX
+                    && crate::descriptor::unmake_title_slots()
+                    && let Some((host, _)) = made.as_ref()
+                    && std::sync::Arc::strong_count(host) == 1
+                {
+                    use windows::core::Interface;
+                    let refs = crate::host::references(&host.texture);
+                    if refs > 1 {
+                        candidate = Some((host.texture.as_raw() as usize, refs));
+                    }
+                }
+                None
+            }
+        };
+        let gone = if gone.is_some() {
+            gone
+        } else if let Some((raw, refs)) = candidate {
+            // Drop `r.host.made` before locking descriptor slots (`HostHeap::made -> r.host.made`).
+            let heap_refs = crate::descriptor::kept_title_slots_count(raw);
+            if heap_refs > 0 && refs == 1 + heap_refs && crate::descriptor::unmake_kept_title_slots(raw) > 0 {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                take_if_idle(&mut made)
+            } else {
+                None
+            }
+        } else {
+            None
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);

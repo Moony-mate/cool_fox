@@ -18,6 +18,24 @@ fn raw_of(resource: &ID3D12Resource) -> usize {
     windows::core::Interface::as_raw(resource) as usize
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Override for [`unmake_title_slots`] within unit tests.
+    static UNMAKE_TITLE_SLOTS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`crate::resource::let_go_idle`] may unmake cold title descriptor
+/// slots (`< count`) retaining an idle host texture
+/// (`VICTORY_UNMAKE_TITLE_SLOTS=1`; off unless asked for).
+pub(crate) fn unmake_title_slots() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNMAKE_TITLE_SLOTS_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNMAKE_TITLE_SLOTS").is_some_and(|v| v == "1"))
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -162,6 +180,11 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Reverse index from `ID3D12Resource::as_raw()` to title descriptor slots
+    /// (`< count`) currently holding it in `kept`, populated only when
+    /// `VICTORY_UNMAKE_TITLE_SLOTS=1` so [`crate::resource::let_go_idle`] can
+    /// unmake cold slots before evicting their host texture.
+    kept_by_res: Mutex<std::collections::HashMap<usize, Vec<u32>>>,
     /// What each slot of `kept` holds (its interface pointer; 0: nothing),
     /// written under the slot's lock and read without it: a draw's slot
     /// mostly gets what it holds already, and the lock, a reference of the
@@ -1684,6 +1707,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_by_res: Mutex::default(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -2932,20 +2956,39 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned) and retires any COM resources held in those slots so idle
+    /// textures are not pinned after their command list finishes.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        let mut retired = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                let mut given = 0u32;
+                for (offset, taken) in slots.iter_mut().enumerate() {
+                    if *taken {
+                        given += 1;
+                        *taken = false;
+                    }
+                    let idx = self.count as usize + at as usize + offset;
+                    if let Some(slot) = self.kept.get(idx)
+                        && let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        self.kept_raw[idx].store(0, std::sync::atomic::Ordering::Relaxed);
+                        retired.push(old);
+                    }
+                }
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for old in retired {
+            crate::host::retire_resource(old);
         }
     }
 
@@ -3105,11 +3148,29 @@ impl HostHeap {
         };
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old_raw = slot.as_ref().map(raw_of);
+            let new_raw = resource.as_ref().map(raw_of);
             // The same again: nothing to retire.
-            if slot.as_ref().map(raw_of) == resource.as_ref().map(raw_of) {
+            if old_raw == new_raw {
                 return;
             }
-            self.kept_raw[index as usize].store(resource.as_ref().map_or(0, raw_of), std::sync::atomic::Ordering::Relaxed);
+            self.kept_raw[index as usize].store(new_raw.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+            if index < self.count && unmake_title_slots() {
+                let mut by_res = self.kept_by_res.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(raw) = old_raw
+                    && let Some(slots) = by_res.get_mut(&raw)
+                {
+                    if let Some(pos) = slots.iter().position(|&s| s == index) {
+                        slots.swap_remove(pos);
+                    }
+                    if slots.is_empty() {
+                        by_res.remove(&raw);
+                    }
+                }
+                if let Some(raw) = new_raw {
+                    by_res.entry(raw).or_default().push(index);
+                }
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -3139,6 +3200,51 @@ impl HostHeap {
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Title descriptor slot count (`< self.count`) currently viewing `raw`.
+    /// Returns `0` unless `VICTORY_UNMAKE_TITLE_SLOTS=1` is enabled.
+    pub(crate) fn kept_title_slots_count(&self, raw: usize) -> u32 {
+        if !unmake_title_slots() {
+            return 0;
+        }
+        self.kept_by_res
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&raw)
+            .map_or(0, |slots| slots.len() as u32)
+    }
+
+    /// Unmakes all title descriptor slots (`< self.count`) viewing `raw` so
+    /// an idle `HostTexture` can be evicted without dangling descriptors
+    /// (`VICTORY_UNMAKE_TITLE_SLOTS=1`; off unless asked for).
+    pub(crate) fn unmake_kept_title_slots(&self, raw: usize) -> usize {
+        if !unmake_title_slots() {
+            return 0;
+        }
+        let slots: Vec<u32> = {
+            let by_res = self.kept_by_res.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slots) = by_res.get(&raw) else {
+                return 0;
+            };
+            slots.clone()
+        };
+        let mut unmade = 0;
+        for slot in slots {
+            let _made = self.made.lock(slot);
+            if self
+                .kept_in(slot)
+                .is_some_and(|r| windows::core::Interface::as_raw(&r) as usize == raw)
+            {
+                if self.made.get(slot).unwrap_or(0) == 0 {
+                    self.keep(slot, None);
+                } else {
+                    self.unmake(slot);
+                }
+                unmade += 1;
+            }
+        }
+        unmade
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -6887,5 +6993,98 @@ mod bake_flip_tests {
         assert_eq!(got, pattern);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    fn test_texture(host: &crate::host::Host) -> ID3D12Resource {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut tex: Option<ID3D12Resource> = None;
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: valid test texture creation on live device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+                .unwrap();
+        }
+        tex.unwrap()
+    }
+
+    struct UnmakeTitleSlotsGuard;
+    impl Drop for UnmakeTitleSlotsGuard {
+        fn drop(&mut self) {
+            super::UNMAKE_TITLE_SLOTS_IN_TEST.set(None);
+        }
+    }
+
+    #[test]
+    fn host_heap_release_retires_dynamic_slots_by_default() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        assert!(!super::unmake_title_slots(), "title-slot unmaking must be opt-in");
+        let tex = test_texture(host);
+        let raw = windows::core::Interface::as_raw(&tex) as usize;
+
+        // Title-slot unmaking stays disabled by default.
+        heap.made.set(1, 0x1001);
+        heap.keep(1, Some(tex.clone()));
+        assert_eq!(heap.kept_title_slots_count(raw), 0);
+        assert_eq!(heap.unmake_kept_title_slots(raw), 0);
+        assert!(heap.kept_in(1).is_some());
+        assert_eq!(heap.made.get(1), Some(0x1001));
+
+        // Dynamic slots released when a command list finishes always retire `kept` by default.
+        let dyn_first = heap.dynamic(2).expect("dynamic slots available");
+        heap.keep(dyn_first, Some(tex.clone()));
+        assert!(heap.kept_in(dyn_first).is_some());
+        heap.release(dyn_first, 2);
+        assert!(heap.kept_in(dyn_first).is_none());
+        assert!(heap.keeps(dyn_first, None));
+    }
+
+    #[test]
+    fn unmake_kept_title_slots_releases_slot_references_when_enabled() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let _guard = UnmakeTitleSlotsGuard;
+        super::UNMAKE_TITLE_SLOTS_IN_TEST.set(Some(true));
+
+        let tex = test_texture(host);
+        let raw = windows::core::Interface::as_raw(&tex) as usize;
+        heap.made.set(1, 0x1001);
+        heap.made.set(3, 0x1002);
+        heap.keep(1, Some(tex.clone()));
+        heap.keep(3, Some(tex.clone()));
+        assert_eq!(heap.kept_title_slots_count(raw), 2);
+        assert!(crate::host::references(&tex) >= 3);
+
+        assert_eq!(heap.unmake_kept_title_slots(raw), 2);
+        assert_eq!(heap.kept_title_slots_count(raw), 0);
+        assert!(heap.kept_in(1).is_none());
+        assert!(heap.kept_in(3).is_none());
+        assert_eq!(heap.made.get(1), Some(0));
+        assert_eq!(heap.made.get(3), Some(0));
+        if crate::host::bury_lag() == 0 && crate::queue::queued() == 0 {
+            assert_eq!(crate::host::references(&tex), 1);
+        }
     }
 }
