@@ -1264,6 +1264,11 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    ///
+    /// `VICTORY_KEYS_UNTIL=<file>`: no scripted key is pressed once that file
+    /// is there (a script that presses Enter until the world draws makes it
+    /// then, and the run needs nobody at the keyboard). Looked for only
+    /// while a key of the script is due.
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1292,12 +1297,23 @@ mod host {
             });
             (Instant::now(), keys.collect())
         });
+        static UNTIL: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_UNTIL").filter(|v| !v.is_empty()).map(Into::into));
+        static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::Relaxed;
         let (start, keys) = &*SCRIPT;
+        if keys.is_empty() || OVER.load(Relaxed) {
+            return Vec::new();
+        }
         let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect()
+        let down: Vec<u8> =
+            keys.iter().filter(|&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk).collect();
+        if !down.is_empty() && UNTIL.as_ref().is_some_and(|file| file.exists()) {
+            OVER.store(true, Relaxed);
+            tracing::info!("VICTORY_KEYS: the file of VICTORY_KEYS_UNTIL is there, no more scripted keys");
+            return Vec::new();
+        }
+        down
     }
 
     /// The keyboard's keys held, from the keyboard's raw input

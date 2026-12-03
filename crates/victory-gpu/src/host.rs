@@ -1072,6 +1072,8 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Static samplers in the cache's order, before any pipeline has one.
+        crate::pipeline::samplers::prime(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1300,6 +1302,70 @@ mod tests {
                 assert!(out[..27].iter().chain(&out[N - 27..]).all(|&v| v == 0xee));
             }
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// A source the runtime's record shows in part is read view by view: what
+    /// the views show, zeros for the holes, what is there without a word of
+    /// the runtime's as it is, and zeros for a view that went without a word.
+    #[test]
+    fn copies_read_around_the_holes_the_views_tell_of() {
+        use windows_sys::Win32::System::Memory::*;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const K: usize = 64 << 10;
+        const N: usize = 6 * K;
+        // SAFETY: a placeholder and a section of our own; pages are touched
+        // only while mapped.
+        unsafe {
+            let process = GetCurrentProcess();
+            let base = VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                N,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(base, 0);
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, N as u32, std::ptr::null());
+            assert!(!section.is_null());
+            crate::title_memory_section(section as usize, N as u64, true);
+            let mut expected = vec![0u8; N];
+            // Blocks 2 and 5 stay holes; 1 is mapped with no word of it; 4 is
+            // told of and then unmapped with no word of that.
+            for (block, told) in [(0, true), (1, false), (3, true), (4, true)] {
+                let to = base + block * K;
+                VirtualFree(to as *mut _, K, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                let view = MapViewOfFile3(
+                    section,
+                    process,
+                    to as *const _,
+                    (block * K) as u64,
+                    K,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(view.Value as usize, to);
+                (to as *mut u8).write_bytes(block as u8 + 1, K);
+                if told {
+                    crate::title_memory_view(to, K, section as usize, (block * K) as u64);
+                }
+                if block == 4 {
+                    assert_ne!(UnmapViewOfFile2(process, view, MEM_PRESERVE_PLACEHOLDER), 0);
+                } else {
+                    expected[block * K..(block + 1) * K].fill(block as u8 + 1);
+                }
+            }
+            for (from, to) in [(27, N - 27), (0, N), (K + 5, 3 * K + 9), (2 * K, 3 * K), (4 * K + 1, N), (3 * K, 4 * K)] {
+                let mut out = vec![0xee; N];
+                super::copy_mapped(out.as_mut_ptr().add(from), (base + from) as *const u8, to - from, false);
+                assert_eq!(out[from..to], expected[from..to], "{from:#x}..{to:#x}");
+                assert!(out[..from].iter().chain(&out[to..]).all(|&v| v == 0xee), "{from:#x}..{to:#x}");
+            }
+            crate::inplace::views_gone(base, N);
         }
     }
 
@@ -3068,6 +3134,8 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    #[cfg(feature = "diagnostics")]
+    capture_probes: Vec<(ID3D12Resource, String, u64)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -4756,7 +4824,36 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
+#[cfg(feature = "diagnostics")]
+static CAPTURE_WORK_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    for (buffer, hash, frame) in &list.deferred().capture_probes {
+        let mut mapped = std::ptr::null_mut();
+        let mut invocations = None;
+        unsafe {
+            if buffer.Map(0, None, Some(&mut mapped)).is_ok() && !mapped.is_null() {
+                invocations = Some((*mapped.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>()).CSInvocations);
+                buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+        }
+        static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+        if let Some(invocations) = invocations {
+            if SEEN.get_or_init(Default::default).lock().unwrap_or_else(|err| err.into_inner()).insert(hash.clone()) {
+                tracing::info!(hash, frame, invocations, "capture probe: first completed dispatch");
+            }
+            if invocations != 0 && !CAPTURE_WORK_FOUND.swap(true, Ordering::Relaxed) {
+                tracing::info!(hash, frame, invocations, "capture probe: nonzero GPU work");
+                if let Some(folder) = std::env::var_os("VICTORY_RECORD")
+                    && let Err(err) = std::fs::write(std::path::Path::new(&folder).join("go"), b"gpu work")
+                {
+                    tracing::warn!(%err, "capture trigger write failed");
+                    CAPTURE_WORK_FOUND.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -8021,6 +8118,30 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn begin_capture_probe(&self, hash: &str) -> Option<(ID3D12QueryHeap, ID3D12Resource)> {
+        static TARGETS: OnceLock<Vec<String>> = OnceLock::new();
+        if CAPTURE_WORK_FOUND.load(Ordering::Relaxed) || !TARGETS.get_or_init(|| std::env::var("VICTORY_RECORD_ON_WORK").unwrap_or_default().split(',').filter(|word| word.len()==16).map(str::to_owned).collect()).iter().any(|target| target == hash) { return None; }
+        let host = host()?;
+        let buffer = host.read_back_buffer(size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64)?;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: 1, ..Default::default() }, &mut heap).ok()?; }
+        let heap = heap?;
+        self.keep(&heap);
+        unsafe { self.list.BeginQuery(&heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0); }
+        Some((heap, buffer))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn end_capture_probe(&self, probe: (ID3D12QueryHeap, ID3D12Resource), hash: &str) {
+        let (heap, buffer) = probe;
+        unsafe {
+            self.list.EndQuery(&heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            self.list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, &buffer, 0);
+        }
+        self.deferred().capture_probes.push((buffer, hash.to_owned(), crate::frame::current() as u64));
+    }
+
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
@@ -9627,6 +9748,27 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
     }
+    // A source with holes the runtime knows of (views of physical pages with
+    // unmapped blocks between them: the windows of title memory mostly have
+    // some) is read view by view, and only what lies between is asked about.
+    // Read whole, it failed at the first hole by a fault, which under Wine is
+    // a signal, its one memory lock and an exception sent to our handler:
+    // 1,050 such faults a second in the prologue (run vm2), each followed by
+    // the questions below anyway. `VICTORY_COPY_BY_VIEWS=0`: as before.
+    // (Not for the small copies, 10,000 fills a frame of some hundred bytes
+    // each: the look at the record would cost them more than it saves.)
+    static BY_VIEWS: OnceLock<bool> = OnceLock::new();
+    if !title_dst
+        && len >= 4096
+        && *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_COPY_BY_VIEWS").is_none_or(|v| v != "0"))
+    {
+        let start = src as usize;
+        let runs = crate::inplace::shown_runs(start, len);
+        if !runs.is_empty() && runs[0] != (start, len) {
+            read_around(src, dst, len, &runs);
+            return;
+        }
+    }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     let since = crate::watch::changes();
@@ -9656,6 +9798,30 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// Reads `[src, src + len)` into host memory at `dst`, of which views show
+/// `runs` (in order, inside the range, not all of it): each run in one go,
+/// by pieces if that fails (a mapping changed since the look); what lies
+/// between them as [`read_sparse`] does, the host asked what is there (holes
+/// read as zeros; memory of another kind beside the views is read).
+fn read_around(src: *const u8, dst: *mut u8, len: usize, runs: &[(usize, usize)]) {
+    let start = src as usize;
+    let between = |from: usize, to: usize| {
+        if from < to {
+            read_sparse(from as *const u8, dst.wrapping_add(from - start), to - from);
+        }
+    };
+    let mut done = start;
+    for &(at, n) in runs {
+        between(done, at);
+        let to = dst.wrapping_add(at - start);
+        if !read(at as *const u8, to, n) {
+            read_pieces(at as *const u8, to, n);
+        }
+        done = at + n;
+    }
+    between(done, start + len);
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never

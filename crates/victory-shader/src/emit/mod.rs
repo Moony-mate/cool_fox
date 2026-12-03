@@ -125,6 +125,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use shader::{SLOT_WAVE_SCRATCH, USER_GROUPS_X, USER_GROUPS_Y, WAVE_SCRATCH_BYTES};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
@@ -593,6 +594,12 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let r = emit_split(c, native, p, st, io, res);
+    if matches!(&r, Err(ShaderError::Unsupported { what: NO_WAVE32, .. }))
+        && lds_lockstep_enabled()
+        && let Ok(shader) = lds_lockstep(c, native, p)
+    {
+        return Ok(shader);
+    }
     // `VICTORY_WAVE_WIDE=last`: a program every form and retry above refused, once more with
     // the wave-wide form after all of them ([`WIDE_LAST`]). Programs something else takes are
     // not touched: on this tree the per-lane split of #96 takes 228 of the title's compute
@@ -658,6 +665,34 @@ fn emit_split(
     }
     // the exact form's refusal says more than the inexact one's
     if again.is_err() { exact } else { again }
+}
+
+const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
+
+pub fn lds_lockstep_enabled() -> bool {
+    std::env::var_os("VICTORY_LDS_LOCKSTEP").is_none_or(|value| value != "0")
+}
+
+fn lds_lockstep(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let no_form = ShaderError::Unsupported { offset: 0, what: NO_WAVE32 };
+    let crate::native::StageIo::Cs(cs) = native.io else { return Err(no_form) };
+    let threads = cs.threads.iter().product::<u32>();
+    if !native.wave64 || lower::host_max_wave() != 32 || cs.lds_bytes() == 0
+        || !(64..=1024).contains(&threads) || threads % 64 != 0
+    {
+        return Err(no_form);
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let attempt = || widen(c, native, p, why, false);
+    let result = if threads == 64 { attempt() } else { lower::with_spillable_meets(attempt) };
+    match result {
+        Ok((shader, Some(32))) => Ok(shader),
+        Ok(_) => Err(no_form),
+        Err(err) => {
+            if why { wave_why!("WAVE64-LDS-LOCKSTEP: {err}"); }
+            Err(err)
+        }
+    }
 }
 
 fn emit_forms(
@@ -1002,7 +1037,7 @@ fn emit_forms(
         if wave == Some(64) && lower::host_max_wave() == 32 {
             Err(ShaderError::Unsupported {
                 offset: 0,
-                what: "no wave32 lowering for this wave64 program",
+                what: NO_WAVE32,
             })
         } else {
             Ok(shader)

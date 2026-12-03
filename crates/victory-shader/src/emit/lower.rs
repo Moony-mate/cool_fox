@@ -412,6 +412,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// This shader meets the two halves of each console wave on their own.
     half_meet: bool,
+    retiring_limit: Option<Value>,
+    spill_start: Option<u32>,
+    scratch: Option<(V, V)>,
     /// First LDS dword of the per-wave meet table, and how many sites fit.
     meet_base: u32,
     meet_cap: u32,
@@ -1405,6 +1408,7 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_half_meets`].
     static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SPILL_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The host's group-shared memory, in dwords (32 KiB).
@@ -1421,6 +1425,13 @@ pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn half_meets() -> bool {
     HALF_MEETS.get()
+}
+
+pub(super) fn with_spillable_meets<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore { fn drop(&mut self) { SPILL_MEETS.set(self.0); } }
+    let _restore = Restore(SPILL_MEETS.replace(true));
+    with_half_meets(f)
 }
 
 /// Meet sites emitted for the face-relocation compute, one number for the whole process.
@@ -1768,6 +1779,27 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+fn reduction_limit(parts: &Parts<'_>) -> Option<Value> {
+    if !matches!(parts.native.io, StageIo::Cs(cs) if cs.threads == [1024, 1, 1])
+        || parts.native.code.len() != 9280
+        || !parts.native.wave64
+        || parts.native.code.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte|
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)) != 0x528a_644c_252a_0708
+    {
+        return None;
+    }
+    let (header, block) = parts.p.blocks.iter().enumerate().find(|(_, block)| block.offset == 0x20b8)?;
+    if !parts.st.wide.contains(&header) || parts.st.wave_any[header] != Some(false) {
+        return None;
+    }
+    let compare = block.insts.iter().find(|inst| inst.machine.offset == 0x20bc)?;
+    let thread_id = parts.p.inputs.iter().find(|(reg, _)| *reg == Reg::V(0))?.1;
+    if compare.read(Reg::V(0)) != Some(thread_id) {
+        return None;
+    }
+    compare.read(Reg::S(5))
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -1936,20 +1968,25 @@ impl<'a> Lower<'a> {
                 );
             }
         }
-        // Room for one dword pair per console wave per meet, behind the program's LDS.
-        // A site that does not fit is refused rather than declared past the host's 32 KiB.
         let half_meet = HALF_MEETS.get() && s.wave_size == Some(32);
+        let mut spill_start = None;
         let (meet_base, meet_cap, meet_waves, meet_tally, wave_all, group_all) = if half_meet {
             let group = s.threads.map(|t| t.into_iter().product::<u32>()).unwrap_or(0);
             let waves = group.div_ceil(64).max(1);
-            // Three dwords past the table count meetings, wait polls and wait atomics.
-            let spare = HOST_LDS_DWORDS.saturating_sub(s.lds_dwords).saturating_sub(3);
             let per = 2 * waves;
-            let cap = spare.checked_div(per).unwrap_or(0);
             let base = s.lds_dwords;
-            s.lds_dwords += cap * per;
-            let tally = s.lds_dwords;
-            s.lds_dwords += 3;
+            let tally = base + per;
+            let end = tally + 3;
+            if end > HOST_LDS_DWORDS && SPILL_MEETS.get()
+                && let StageIo::Cs(cs) = x.native.io
+                && cs.lds_bytes() / 4 <= HOST_LDS_DWORDS
+                && end - cs.lds_bytes() / 4 <= super::WAVE_SCRATCH_BYTES / 4
+            {
+                spill_start = Some(cs.lds_bytes() / 4);
+            }
+            let cap = u32::from(end <= HOST_LDS_DWORDS || spill_start.is_some());
+            if let Some(guest) = spill_start { s.lds_dwords = guest; }
+            else if cap != 0 { s.lds_dwords = end; }
             (
                 base,
                 cap,
@@ -2161,6 +2198,11 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             half_meet,
+            retiring_limit: if spill_start.is_some() && std::env::var_os("VICTORY_WAVE_RETIRE").is_some_and(|value| value == "1") {
+                reduction_limit(x)
+            } else { None },
+            spill_start,
+            scratch: None,
             meet_base,
             meet_cap,
             meet_waves,
@@ -2787,10 +2829,24 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         if self.half_meet {
+            if self.spill_start.is_some() {
+                let entry = self.s.entry;
+                let handle = self.s.root_uav_handle(super::SLOT_WAVE_SCRATCH);
+                let width = self.host_word(RootType::Other(super::USER_GROUPS_X), 0, 0);
+                let height = self.host_word(RootType::Other(super::USER_GROUPS_Y), 0, 0);
+                let [Val::I32(x), Val::I32(y), Val::I32(z)] = [0, 1, 2].map(|axis| self.compute_id("groupId.i32", 94, axis)) else { unreachable!() };
+                let slice = self.s.m.bin(entry, Bin::Mul, z, height);
+                let row = self.s.m.bin(entry, Bin::Add, slice, y);
+                let rows = self.s.m.bin(entry, Bin::Mul, row, width);
+                let group = self.s.m.bin(entry, Bin::Add, rows, x);
+                let stride = self.s.m.i32(super::WAVE_SCRATCH_BYTES);
+                let base = self.s.m.bin(entry, Bin::Mul, group, stride);
+                self.scratch = Some((handle, base));
+            }
             // The meet slots start at zero, then the wave counter, both before any thread leaves.
             self.zero_meet_slots();
             let _ = self.wave_base();
-            self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET));
+            if self.scratch.is_none() { self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET)); }
         }
         if counted {
             // Before anything else, so that wave counts, reads of the first
@@ -2913,6 +2969,9 @@ impl<'a> Lower<'a> {
         let code_table = std::mem::take(&mut self.code_words);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if self.half_meet && self.meet_cap == 0 {
+            return Err(unsupported(0, "no group memory left for wave counters"));
+        }
         if let Some(what) = self.meet_refuse {
             return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
         }
@@ -4573,11 +4632,9 @@ impl<'a> Lower<'a> {
             return Some(v);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let lds = self.s.lds();
         let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
+        self.private_word(e, k, Some((false, zero)));
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
@@ -4595,8 +4652,7 @@ impl<'a> Lower<'a> {
         };
         let add = self.s.m.select(e, first, k32, zero);
         let add = partial.map_or(add, |small| self.s.m.select(e, small, zero, add));
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+        let old = self.private_word(e, k, Some((true, add)));
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         // A partial wave owns the tail even when it reaches the allocator
         // first. Only full waves reserve ranges from the counter; otherwise
@@ -4651,9 +4707,33 @@ impl<'a> Lower<'a> {
         {
             self.group_barriers += 1;
         }
-        let mode = self.s.m.i32(meeting_mode());
+        let mode = self.s.m.i32(meeting_mode() | if self.scratch.is_some() { 4 } else { 0 });
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    fn private_word(&mut self, block: usize, index: V, write: Option<(bool, V)>) -> V {
+        let zero = self.s.m.i32(0);
+        if let Some((handle, base)) = self.scratch {
+            let start = self.s.m.i32(self.spill_start.expect("scratch layout"));
+            let word = self.s.m.bin(block, Bin::Sub, index, start);
+            let two = self.s.m.i32(2);
+            let bytes = self.s.m.bin(block, Bin::Shl, word, two);
+            let offset = self.s.m.bin(block, Bin::Add, base, bytes);
+            let (add, value) = write.unwrap_or((true, zero));
+            let opcode = self.s.m.i32(if add { 0 } else { 8 });
+            let undef = self.s.m.undef(self.s.t.i32);
+            self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78,
+                &[handle, opcode, offset, undef, undef, value])
+        } else {
+            let lds = self.s.lds();
+            let ptr = self.s.m.element(block, lds, index);
+            match write {
+                Some((true, value)) => self.s.m.atomic(block, Rmw::Add, ptr, value),
+                Some((false, value)) => { self.s.m.store(block, ptr, value); zero }
+                None => self.s.m.load(block, ptr),
+            }
+        }
     }
 
     /// Every thread of the group runs the IR block now being lowered.
@@ -4701,17 +4781,16 @@ impl<'a> Lower<'a> {
         done
     }
 
-    /// One visit of this console wave, in its own pair of LDS dwords, with its own wait block.
+    /// One visit of this console wave, reusing its pair of LDS dwords at every meet.
     /// The first lane of each half publishes the next count; the other half reads that dword
     /// until the count has reached this visit. A later visit of a loop does not reuse the count.
     fn half_meet_at(&mut self, block: usize) -> usize {
-        if self.meets >= self.meet_cap {
+        if self.meet_cap == 0 {
             if self.meet_refuse.is_none() {
                 self.meet_refuse = Some("more half-meets than the group memory holds");
             }
             return block;
         }
-        let site = self.meets;
         self.meets += 1;
         #[cfg(test)]
         {
@@ -4725,7 +4804,7 @@ impl<'a> Lower<'a> {
         let left = self.s.m.take_term(block);
         // Publishing the arrival counter must not become visible before
         // this half's shared payload. Atomics alone are not an LDS fence.
-        let fence = self.s.m.i32(8);
+        let fence = self.s.m.i32(if self.scratch.is_some() { 8 | 4 } else { 8 });
         self.s.op(block, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[fence]);
         let thread = self.console_thread();
         let sixty3 = self.s.m.i32(63);
@@ -4734,12 +4813,8 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(block, Bin::LShr, in_wave, five);
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(block, Bin::LShr, thread, six);
-        let per = self.s.m.i32(2 * self.meet_waves);
-        let site_v = self.s.m.i32(site);
-        let wave_pair = self.s.m.bin(block, Bin::Mul, site_v, per);
         let two = self.s.m.i32(2);
-        let base = self.s.m.i32(self.meet_base);
-        let at_wave = self.s.m.bin(block, Bin::Add, base, wave_pair);
+        let at_wave = self.s.m.i32(self.meet_base);
         let wave_off = self.s.m.bin(block, Bin::Mul, wave, two);
         let at_wave = self.s.m.bin(block, Bin::Add, at_wave, wave_off);
         let index = self.s.m.bin(block, Bin::Add, at_wave, half);
@@ -4757,9 +4832,7 @@ impl<'a> Lower<'a> {
         // atomic counter without advancing its generation.
         let (yes, no, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(block, Term::CondBr(first, yes, no));
-        let lds = self.s.lds();
-        let mine = self.s.m.element(yes, lds, index);
-        let old_yes = self.s.m.atomic(yes, Rmw::Add, mine, one);
+        let old_yes = self.private_word(yes, index, Some((true, one)));
         self.s.m.terminate(yes, Term::Br(join));
         self.s.m.terminate(no, Term::Br(join));
         let i32t = self.s.t.i32;
@@ -4773,14 +4846,14 @@ impl<'a> Lower<'a> {
         let polls = self.s.m.phi(wait, i32t);
         let (lyes, lno, ljoin) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(first, lyes, lno));
-        let theirs = self.s.m.element(lyes, lds, other);
-        let seen_yes = self.s.m.atomic(lyes, Rmw::Add, theirs, zero);
+        let seen_yes = self.private_word(lyes, other, Some((true, zero)));
         self.s.m.terminate(lyes, Term::Br(ljoin));
         self.s.m.terminate(lno, Term::Br(ljoin));
         let seen_lane = self.s.m.phi(ljoin, i32t);
         self.s.m.set_phi(seen_lane, vec![(seen_yes, lyes), (zero, lno)]);
         let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
-        let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
+        let distance = self.s.m.bin(ljoin, Bin::Sub, seen, generation);
+        let ready = self.s.m.cmp(ljoin, pred::SGE, distance, zero);
         let polled = self.s.m.bin(ljoin, Bin::Add, polls, one);
         self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
         let start = self.s.m.i32(0);
@@ -4789,13 +4862,15 @@ impl<'a> Lower<'a> {
         // fence orders memory only; it does not wait for unrelated waves.
         self.s.op(done, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[fence]);
         self.cur = done;
-        let who = self.tally_lane(done);
-        let guarded = self.begin_guarded(Some(who));
-        let here = self.cur;
-        self.lds_tally(here, 0, one);
-        self.lds_tally(here, 1, polled);
-        self.lds_tally(here, 2, polled);
-        self.end_guarded(guarded, &[]);
+        if self.scratch.is_none() {
+            let who = self.tally_lane(done);
+            let guarded = self.begin_guarded(Some(who));
+            let here = self.cur;
+            self.lds_tally(here, 0, one);
+            self.lds_tally(here, 1, polled);
+            self.lds_tally(here, 2, polled);
+            self.end_guarded(guarded, &[]);
+        }
         let after = self.cur;
         // The rest of this instruction was aimed at the block the meet closed.
         self.s.m.continues(block, after);
@@ -4870,10 +4945,8 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(head, Term::CondBr(more, body, done));
         let base = self.s.m.i32(self.meet_base);
         let idx = self.s.m.bin(body, Bin::Add, base, i);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(body, lds, idx);
         let zero = self.s.m.i32(0);
-        self.s.m.store(body, ptr, zero);
+        self.private_word(body, idx, Some((false, zero)));
         // Clear each dword once across the group, instead of every thread
         // clearing the entire rendezvous table independently.
         let stride = self.s.m.i32(self.s.threads.expect("compute group").iter().product());
@@ -4922,16 +4995,12 @@ impl<'a> Lower<'a> {
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
+        self.private_word(at, index, Some((false, mine)));
         let at = self.order_waves(at, barrier_block);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
+        let lo = self.private_word(at, pair, None);
+        let hi = self.private_word(at, k1, None);
         // the slots are written again only after every thread read them
         let _at = self.order_waves(at, barrier_block);
         Ok((lo, hi))
@@ -4997,7 +5066,30 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
 
+    fn reduction_overlap(&mut self, limit: Value, upper: bool) -> Result<V, Why> {
+        let threshold = self.i32_of(limit)?;
+        let base = self.wave_base().ok_or("missing wave base for reduction")?;
+        let mask = self.s.m.i32(!63u32);
+        let start = self.s.m.bin(self.cur, Bin::And, base, mask);
+        let first = if upper {
+            let half = self.s.m.i32(32);
+            self.s.m.bin(self.cur, Bin::Or, start, half)
+        } else { start };
+        Ok(self.s.m.cmp(self.cur, pred::IUGT, threshold, first))
+    }
+
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
+        if self.x.p.blocks[b].offset == 0x20b8 && !self.reached_by_group() && let Some(limit) = self.retiring_limit {
+            let overlaps = self.reduction_overlap(limit, false)?;
+            let guarded = self.begin_guarded(Some(overlaps));
+            let voted = self.wave_wide_vote(b, when)?;
+            let empty = self.s.m.bool(true);
+            return Ok(self.end_guarded(guarded, &[(voted, empty)])[0]);
+        }
+        self.wave_wide_vote(b, when)
+    }
+
+    fn wave_wide_vote(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = WAVE_WIDE_ELSEWHERE;
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
@@ -6167,7 +6259,19 @@ impl<'a> Lower<'a> {
                         self.lds_reads += 1;
                     }
                 }
-                self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                if let Some(limit) = self.retiring_limit
+                    && (0x20c4..0x2190).contains(&inst.machine.offset)
+                    && !self.reached_by_group()
+                {
+                    let both = self.reduction_overlap(limit, true).map_err(|why| unsupported(inst.machine.offset, why))?;
+                    let guarded = self.begin_guarded(Some(both));
+                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                    self.end_guarded(guarded, &[]);
+                    let mode = self.s.m.i32(8);
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[mode]);
+                } else {
+                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                }
             }
             if self.half_meet {
                 self.lds_run = Some(write);
@@ -9750,13 +9854,10 @@ impl<'a> Lower<'a> {
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
                     let k = self.exchange_pair(slot);
                     let at = self.begin_guarded(Some(is));
-                    let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
+                    self.private_word(self.cur, k, Some((false, a)));
                     self.end_guarded(at, &[]);
                     let c2 = self.order_waves(self.cur, Some(self.cur_ir));
-                    let ptr = self.s.m.element(c2, lds, k);
-                    let r = self.s.m.load(c2, ptr);
+                    let r = self.private_word(c2, k, None);
                     let _c2 = self.order_waves(c2, Some(self.cur_ir));
                     return int(self, r);
                 }

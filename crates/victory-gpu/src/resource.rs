@@ -1219,6 +1219,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Made with the formats a view the title places in its memory may read
+    /// it as ([`cast_formats`]).
+    cast: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1263,6 +1266,12 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// Of a texture made for a view the title placed in the memory of a
+    /// texture the host writes: the serial of that texture's host copy, if
+    /// this one's slots were made as views of it ([`alias_view`]; 0: they
+    /// show this texture's own host copy; [`THROUGH_ASKED`]: they do, and
+    /// were asked to be made again as such views).
+    through: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1688,6 +1697,279 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
         return None;
     }
     Some(Held(other))
+}
+
+/// Whether a view the title places, in another format, in the memory of a
+/// texture the host writes is made as a view of that texture's own host copy
+/// (`VICTORY_ALIAS_VIEW=1`; off unless asked for), where the host can read
+/// one texture in two formats (relaxed format casting). Else what the host
+/// wrote is copied into a texture of the view's own at every read after a
+/// write (`crate::texture::alias`: texture to buffer to texture; 75 a frame
+/// in the prologue, 51 us of the card each, RTX 5060 under Proton).
+#[cfg(windows)]
+pub(crate) fn alias_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        if std::env::var_os("VICTORY_ALIAS_VIEW").is_none_or(|v| v != "1") {
+            return false;
+        }
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        let can = known.is_ok() && o.RelaxedFormatCastingSupported.as_bool() && host.device.cast::<ID3D12Device10>().is_ok();
+        tracing::info!(
+            can,
+            "views placed in the memory of textures the host writes are made as views of those textures, no copy (VICTORY_ALIAS_VIEW=1)"
+        );
+        can
+    })
+}
+
+/// R32_UINT, and R9G9B9E5_SHAREDEXP: what the title reads such a texture as
+/// through the views it places in its memory ([`alias_of`]).
+#[cfg(windows)]
+const CAST: [u32; 2] = [42, 67];
+
+/// The formats a host texture of description `d` (the host's) is made
+/// readable in ([`alias_views`]): a colour texture the host writes as
+/// R32_UINT, as R9G9B9E5 too.
+#[cfg(windows)]
+fn cast_formats(d: &ResourceDesc) -> Option<[u32; 2]> {
+    const TARGET_OR_UNORDERED: u32 = 0x1 | 0x4;
+    const DEPTH: u32 = 0x2;
+    (d.format == CAST[0]
+        && d.flags & TARGET_OR_UNORDERED != 0
+        && d.flags & DEPTH == 0
+        && d.sample_count <= 1
+        && alias_views())
+    .then_some(CAST)
+}
+
+/// Marks host textures made with [`cast_formats`] (private data of the
+/// texture: it goes with it).
+#[cfg(windows)]
+const CAST_TAG: windows::core::GUID = windows::core::GUID::from_u128(0x5d0c_8a41_27b3_4e0a_9a57_3f1c_62d4_e9b1);
+
+#[cfg(windows)]
+fn cast_tagged(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    let (mut tag, mut size) = (0u8, 1u32);
+    // SAFETY: a live texture; room for the one byte asked for.
+    unsafe { texture.GetPrivateData(&CAST_TAG, &mut size, Some((&raw mut tag).cast())) }.is_ok() && tag == 1
+}
+
+/// A committed host texture of description `d` (the host's) that views may
+/// read in each of `formats`; `None` if the host will not make it, or the
+/// state it is to start in has no layout of its own (then it is made as any
+/// other, and read in its own format only).
+#[cfg(windows)]
+fn host_texture_cast(
+    d: &ResourceDesc,
+    state: u32,
+    clear: Option<&[u32; 5]>,
+    formats: [u32; 2],
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::core::Interface;
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    let layout = match state {
+        0 => D3D12_BARRIER_LAYOUT_COMMON,
+        0x4 => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        0x8 => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        0x400 => D3D12_BARRIER_LAYOUT_COPY_DEST,
+        0x800 => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        s if s & !SHADER_RESOURCE == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        _ => {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                tracing::info!(state = format_args!("{state:#x}"), "a texture to be read in a second format starts in a state with no layout of its own: made as any other");
+            }
+            return None;
+        }
+    };
+    let host = crate::host::host()?;
+    let device = host.device.cast::<ID3D12Device10>().ok()?;
+    // SAFETY: the description has the host's layout (as `host_texture_as`
+    // passes it on).
+    let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Alignment: plain.Alignment,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        Format: plain.Format,
+        SampleDesc: plain.SampleDesc,
+        Layout: plain.Layout,
+        // (Read by shaders through the view in the second format, whatever
+        // the title says of its own.)
+        Flags: plain.Flags & !D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+        SamplerFeedbackMipRegion: Default::default(),
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let formats = formats.map(|f| DXGI_FORMAT(f as i32));
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: a plain description; the clear value has the host's layout
+    // (format, then colour or depth and stencil); the out pointer is ours.
+    let made = unsafe {
+        device.CreateCommittedResource3(
+            &heap,
+            crate::host::not_resident(),
+            &desc,
+            layout,
+            clear.map(|v| std::ptr::from_ref(v).cast()),
+            None,
+            Some(&formats),
+            &mut texture,
+        )
+    };
+    if let Err(e) = &made {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(error = %e, "no host texture with a second format to read it in (made as any other: views placed in it are copied)");
+        }
+        return None;
+    }
+    let texture = texture?;
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        tracing::info!(width = d.width, height = d.height, flags = format_args!("{:#x}", d.flags), state = format_args!("{state:#x}"), "a host texture made to be read in a second format");
+    }
+    // SAFETY: a live texture; one byte.
+    let tag = 1u8;
+    if unsafe { texture.SetPrivateData(&CAST_TAG, 1, Some((&raw const tag).cast())) }.is_err() {
+        return None;
+    }
+    Some(texture)
+}
+
+/// For a view of title texture `this` in `format` (the title's; 0: the
+/// texture's own): the host copy of the texture the host writes in the same
+/// memory ([`alias_of`]), if the view can be made of that copy itself
+/// ([`alias_views`]). Then `this` is noted as shown through it, and a draw
+/// that reads the view reads that texture where it is ([`alias_through`]):
+/// no copy. `None`: the view shows `this`'s own host copy, as before.
+///
+/// The other slots that show `this` are made again when this changes (the
+/// source is new, or gone): they show the copy they were made of until then.
+#[cfg(windows)]
+pub(crate) fn alias_view(this: This, format: u32) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const DENY_SHADER_RESOURCE: u32 = 0x8;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let source = if alias_views() {
+        let format = pc_format(if format == 0 { r.desc.format } else { format });
+        alias_of(this)
+            .and_then(|source| hosted(source.get(), true))
+            .map(|made| made.0)
+            .filter(|host| {
+                let fits = host.cast && format == CAST[1] && host.tiled.is_none() && host.base == 0 && host.flags & DENY_SHADER_RESOURCE == 0;
+                if !fits {
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 8 {
+                        // SAFETY: a live texture.
+                        let own = unsafe { host.texture.GetDesc() };
+                        tracing::info!(
+                            view = ?this,
+                            cast = host.cast,
+                            view_format = format,
+                            texture_format = own.Format.0,
+                            texture_flags = format_args!("{:#x}", host.flags),
+                            tiled = host.tiled.is_some(),
+                            base = host.base,
+                            "a view placed in a texture the host writes is not made of that texture (copied instead)"
+                        );
+                    }
+                }
+                fits
+            })
+    } else {
+        None
+    };
+    let serial = source.as_ref().map_or(0, |host| host.serial);
+    let before = r.host.through.load(Relaxed);
+    // (Asked for and not to be had: it stays asked, or every read would ask
+    // again.)
+    if before != serial && !(serial == 0 && before == THROUGH_ASKED) {
+        r.host.through.store(serial, Relaxed);
+        crate::descriptor::host::levels_changed(r.data() as u64);
+    }
+    source
+}
+
+/// [`Hosted::through`] of a texture whose slots were made before the texture
+/// the host writes in its memory was there (the title writes the view's slot
+/// first): asked once to be made again, as views of that texture.
+#[cfg(windows)]
+const THROUGH_ASKED: u64 = u64::MAX;
+
+/// Whether the slots of `this`, a texture made for a view placed in the
+/// memory of `source` ([`alias_of`]), show `source`'s host copy itself
+/// ([`alias_view`]): what reads the view reads `source`. If they were made
+/// of a host copy `source` no longer has, they are made again, and until
+/// then `this` is read as its own texture, filled by a copy.
+#[cfg(windows)]
+pub(crate) fn alias_through(this: This, source: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    let through = r.host.through.load(Relaxed);
+    if through == THROUGH_ASKED {
+        return false;
+    }
+    let made = hosted(source, false).map(|made| made.0);
+    if through == 0 {
+        // Its slots show its own host copy: made before `source` was there.
+        // Once, they are made again ([`alias_view`] then finds it).
+        if alias_views()
+            && made.is_some_and(|host| host.cast)
+            && r.host.through.compare_exchange(0, THROUGH_ASKED, Relaxed, Relaxed).is_ok()
+        {
+            crate::descriptor::host::levels_changed(r.data() as u64);
+        }
+        return false;
+    }
+    if made.is_some_and(|host| host.serial == through) {
+        return true;
+    }
+    alias_gone(this);
+    false
+}
+
+/// `this` has no texture the host writes in its memory any more
+/// ([`alias_of`] finds none): slots made as views of one ([`alias_view`])
+/// are made again, of its own host copy.
+#[cfg(windows)]
+pub(crate) fn alias_gone(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.host.through.load(Relaxed) == 0 {
+        return;
+    }
+    // (Asked only: its slots show its own host copy as they are.)
+    if !matches!(r.host.through.swap(0, Relaxed), 0 | THROUGH_ASKED) {
+        crate::descriptor::host::levels_changed(r.data() as u64);
+    }
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -2585,6 +2867,7 @@ pub(crate) fn let_go_idle() {
                 taken
             } else {
                 if most != u64::MAX
+                    && crate::descriptor::unmake_title_slots()
                     && let Some((host, _)) = made.as_ref()
                 {
                     if std::sync::Arc::strong_count(host) > 1 {
@@ -2871,7 +3154,6 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            texture,
             state: std::sync::atomic::AtomicU32::new(state),
             march_uav: Default::default(),
             bytes,
@@ -2883,6 +3165,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            cast: cast_tagged(&texture),
+            texture,
         }
     }
 
@@ -2909,6 +3193,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            cast: false,
         }
     }
 }
@@ -3109,6 +3394,13 @@ fn host_texture_as(
                 &mut texture,
             )
         }
+    } else if let Some(cast) = cast_formats(&d).and_then(|formats| {
+        host_texture_cast(&d, crate::host::legal_for(d.flags, crate::host::texture_state(state)), clear_value.as_ref(), formats)
+    }) {
+        // Readable in a second format: what the title's placed views of
+        // its memory read it as ([`alias_view`]).
+        texture = Some(cast);
+        Ok(())
     } else {
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
@@ -3289,6 +3581,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            through: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

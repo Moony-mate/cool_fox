@@ -524,6 +524,11 @@ impl HostPipeline {
         }
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool();
+        for (s, _) in &stages {
+            if let Some(t) = s.translated() {
+                super::samplers::know(&host.device, &t.host.static_samplers, aniso_point_mip_supported);
+            }
+        }
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -585,6 +590,7 @@ impl HostPipeline {
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                             || slot == victory_shader::emit::SLOT_MEET
+                            || slot == victory_shader::emit::SLOT_WAVE_SCRATCH
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES

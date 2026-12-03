@@ -24,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -64,6 +66,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_WIDE_ONLY",
             "VICTORY_PAIR_MEET",
             "VICTORY_PAIR_MEET_SKIP",
+            "VICTORY_WAVE_RETIRE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -97,6 +100,7 @@ fn build() -> [u8; 32] {
         for name in ["VICTORY_DEFRAG", "VICTORY_LDS_FLAGS"] {
             bytes.push(u8::from(std::env::var_os(name).is_none_or(|v| v != "0")));
         }
+        bytes.push(u8::from(victory_shader::emit::lds_lockstep_enabled()));
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw

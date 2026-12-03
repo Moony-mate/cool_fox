@@ -76,6 +76,10 @@ pub const SLOT_FAULTS: u8 = 253;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;
+pub const SLOT_WAVE_SCRATCH: u8 = 251;
+pub const WAVE_SCRATCH_BYTES: u32 = 512;
+pub const USER_GROUPS_X: u32 = 0x107;
+pub const USER_GROUPS_Y: u32 = 0x108;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address

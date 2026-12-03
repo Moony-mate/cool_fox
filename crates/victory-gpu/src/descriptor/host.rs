@@ -18,6 +18,24 @@ fn raw_of(resource: &ID3D12Resource) -> usize {
     windows::core::Interface::as_raw(resource) as usize
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Override for [`unmake_title_slots`] within unit tests.
+    static UNMAKE_TITLE_SLOTS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`crate::resource::let_go_idle`] may unmake cold title descriptor
+/// slots (`< count`) retaining an idle host texture
+/// (`VICTORY_UNMAKE_TITLE_SLOTS=1`; off unless asked for).
+pub(crate) fn unmake_title_slots() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNMAKE_TITLE_SLOTS_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNMAKE_TITLE_SLOTS").is_some_and(|v| v == "1"))
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -3183,7 +3201,7 @@ impl HostHeap {
                 return;
             }
             self.kept_raw[index as usize].store(new_raw.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-            if index < self.count {
+            if index < self.count && unmake_title_slots() {
                 let mut by_res = self.kept_by_res.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(raw) = old_raw
                     && let Some(slots) = by_res.get_mut(&raw)
@@ -3231,7 +3249,11 @@ impl HostHeap {
     }
 
     /// Title descriptor slot count (`< self.count`) currently viewing `raw`.
+    /// Returns `0` unless `VICTORY_UNMAKE_TITLE_SLOTS=1` is enabled.
     pub(crate) fn kept_title_slots_count(&self, raw: usize) -> u32 {
+        if !unmake_title_slots() {
+            return 0;
+        }
         self.kept_by_res
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3240,8 +3262,12 @@ impl HostHeap {
     }
 
     /// Unmakes all title descriptor slots (`< self.count`) viewing `raw` so
-    /// an idle `HostTexture` can be evicted without dangling descriptors.
+    /// an idle `HostTexture` can be evicted without dangling descriptors
+    /// (`VICTORY_UNMAKE_TITLE_SLOTS=1`; off unless asked for).
     pub(crate) fn unmake_kept_title_slots(&self, raw: usize) -> usize {
+        if !unmake_title_slots() {
+            return 0;
+        }
         let slots: Vec<u32> = {
             let by_res = self.kept_by_res.lock().unwrap_or_else(|e| e.into_inner());
             let Some(slots) = by_res.get(&raw) else {
@@ -4786,6 +4812,23 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // A view the title placed, in another format, in the memory of a
+            // texture the host writes: of that texture's own host copy, in
+            // the view's format, where the host reads one texture in two
+            // (`crate::resource::alias_view`). The draw then reads the
+            // texture where it is; else its texels are copied into a host
+            // copy of the view's own at every read (`crate::texture::alias`).
+            if let Some(words) = desc
+                && let Some(source) = crate::resource::alias_view(resource, words[0])
+            {
+                let mut view = srv_desc(words);
+                // (No format named: the view's own texture's, not the one
+                // the host writes this one in.)
+                view.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                // SAFETY: a live texture and a slot of our heap.
+                unsafe { device.CreateShaderResourceView(&source.texture, Some(&view), at) };
+                return Some(Some(source.texture.clone()));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
@@ -6750,6 +6793,62 @@ mod bake_flip_tests {
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
     }
 
+    /// With `VICTORY_ALIAS_VIEW=1` on a host that reads one texture in two
+    /// formats: the slot of an R9G9B9E5 view placed in the memory of an
+    /// R32_UINT texture the host writes is a view of that texture's own host
+    /// copy, the view's texture is noted as shown through it, and it is so
+    /// no longer once that texture is gone. (Run with the variable set, on a
+    /// real device; without either it checks nothing.)
+    #[test]
+    fn a_view_placed_in_a_written_texture_is_a_view_of_that_texture() {
+        use super::*;
+        use windows::core::Interface;
+
+        let Some(_) = host() else {
+            return; // no host GPU
+        };
+        if !crate::resource::alias_views() {
+            println!("not checked: VICTORY_ALIAS_VIEW is not 1, or the host reads a texture in its own format only");
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        println!("checked: the host reads a texture in a second format");
+        let at = 0x7fed_3000_0000u64;
+        let rgb9e5 = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 67, 1, 0, 0, 0x4, 0];
+        let mut uav_words = [0u32; 16];
+        (uav_words[0], uav_words[1]) = (42, 4);
+        (uav_words[10], uav_words[11]) = (at as u32, (at >> 32) as u32);
+        let uav_placed = View::Placed(true, rgb9e5, uav_words);
+        let Some(View::Unordered(uav_obj, _, _)) = placed_texture(&uav_placed) else {
+            panic!("expected placed UAV texture");
+        };
+        assert!(make(&uav_placed, heap.cpu(1)).flatten().is_some());
+
+        let mut srv_words = [0u32; 16];
+        (srv_words[0], srv_words[1], srv_words[2], srv_words[5]) = (67, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 1);
+        (srv_words[10], srv_words[11]) = (at as u32, (at >> 32) as u32);
+        let srv_placed = View::Placed(false, rgb9e5, srv_words);
+        let Some(View::Shader(srv_obj, _)) = placed_texture(&srv_placed) else {
+            panic!("expected placed SRV texture");
+        };
+        let shown = make(&srv_placed, heap.cpu(2)).flatten().expect("a view of the written texture");
+        let written = crate::resource::host_resource(uav_obj as crate::object::This).unwrap();
+        assert_eq!(shown.as_raw(), written.as_raw(), "the slot shows the texture the host writes");
+        assert!(crate::resource::alias_through(srv_obj as crate::object::This, uav_obj as crate::object::This));
+        // A draw that reads it brings that texture to a read state: no copy.
+        let list = host().unwrap().new_list().unwrap();
+        crate::list::ensure_state(&list, uav_obj as crate::object::This, 0x40 | 0x80);
+        list.close();
+        host().unwrap().execute(&[&list]);
+        // SAFETY: plain device query.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+        // Nothing the host writes there any more: its own host copy again.
+        crate::resource::alias_gone(srv_obj as crate::object::This);
+        assert!(!crate::resource::alias_through(srv_obj as crate::object::This, uav_obj as crate::object::This));
+    }
+
     /// Placed unordered texture views (2D and 3D) mirror onto host unordered
     /// access textures when written into a shader-visible heap, reuse an
     /// existing target at the same address, and feed shader views placed at
@@ -6964,15 +7063,8 @@ mod bake_flip_tests {
         assert!(limit >= PORTABLE_VIEWS - 1);
     }
 
-    #[test]
-    fn unmake_kept_title_slots_releases_slot_references() {
+    fn test_texture(host: &crate::host::Host) -> ID3D12Resource {
         use windows::Win32::Graphics::Direct3D12::*;
-        let Some(host) = host() else {
-            return; // no host GPU
-        };
-        let Some(heap) = HostHeap::new(false, 8) else {
-            return;
-        };
         let mut tex: Option<ID3D12Resource> = None;
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -6994,7 +7086,55 @@ mod bake_flip_tests {
                 .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
                 .unwrap();
         }
-        let tex = tex.unwrap();
+        tex.unwrap()
+    }
+
+    struct UnmakeTitleSlotsGuard;
+    impl Drop for UnmakeTitleSlotsGuard {
+        fn drop(&mut self) {
+            super::UNMAKE_TITLE_SLOTS_IN_TEST.set(None);
+        }
+    }
+
+    #[test]
+    fn host_heap_release_retires_dynamic_slots_by_default() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        assert!(!super::unmake_title_slots(), "title-slot unmaking must be opt-in");
+        let tex = test_texture(host);
+        let raw = windows::core::Interface::as_raw(&tex) as usize;
+
+        heap.made.set(1, 0x1001);
+        heap.keep(1, Some(tex.clone()));
+        assert_eq!(heap.kept_title_slots_count(raw), 0);
+        assert_eq!(heap.unmake_kept_title_slots(raw), 0);
+        assert!(heap.kept_in(1).is_some());
+        assert_eq!(heap.made.get(1), Some(0x1001));
+
+        let dyn_first = heap.dynamic(2).expect("dynamic slots available");
+        heap.keep(dyn_first, Some(tex.clone()));
+        assert!(heap.kept_in(dyn_first).is_some());
+        heap.release(dyn_first, 2);
+        assert!(heap.kept_in(dyn_first).is_none());
+        assert!(heap.keeps(dyn_first, None));
+    }
+
+    #[test]
+    fn unmake_kept_title_slots_releases_slot_references_when_enabled() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let _guard = UnmakeTitleSlotsGuard;
+        super::UNMAKE_TITLE_SLOTS_IN_TEST.set(Some(true));
+
+        let tex = test_texture(host);
         let raw = windows::core::Interface::as_raw(&tex) as usize;
         heap.made.set(1, 0x1001);
         heap.made.set(3, 0x1002);
@@ -7012,12 +7152,5 @@ mod bake_flip_tests {
         if crate::host::bury_lag() == 0 && crate::queue::queued() == 0 {
             assert_eq!(crate::host::references(&tex), 1);
         }
-
-        // Dynamic slots released when a command list finishes must also release `kept`.
-        let dyn_first = heap.dynamic(2).expect("dynamic slots available");
-        heap.keep(dyn_first, Some(tex.clone()));
-        assert!(heap.kept_in(dyn_first).is_some());
-        heap.release(dyn_first, 2);
-        assert!(heap.kept_in(dyn_first).is_none());
     }
 }

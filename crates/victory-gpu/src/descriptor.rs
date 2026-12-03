@@ -602,6 +602,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::draw::in_place_indirect_line(frames);
+    crate::draw::alias_reads_line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -718,10 +719,19 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Whether cold title descriptor-slot unmaking is enabled (`VICTORY_UNMAKE_TITLE_SLOTS=1`).
+#[cfg(windows)]
+pub(crate) fn unmake_title_slots() -> bool {
+    host::unmake_title_slots()
+}
+
 /// Number of title descriptor slots (`< count`) across all live view heaps
 /// currently retaining `raw` (`ID3D12Resource::as_raw()`).
 #[cfg(windows)]
 pub(crate) fn kept_title_slots_count(raw: usize) -> u32 {
+    if !unmake_title_slots() {
+        return 0;
+    }
     let Ok(heaps) = SHADER_HEAPS.try_read() else {
         return 0;
     };
@@ -739,6 +749,9 @@ pub(crate) fn kept_title_slots_count(raw: usize) -> u32 {
 /// `raw` so [`crate::resource::let_go_idle`] can retire idle host textures.
 #[cfg(windows)]
 pub(crate) fn unmake_kept_title_slots(raw: usize) -> usize {
+    if !unmake_title_slots() {
+        return 0;
+    }
     let Ok(heaps) = SHADER_HEAPS.try_read() else {
         return 0;
     };

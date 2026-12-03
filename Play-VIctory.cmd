@@ -36,6 +36,7 @@ if not exist "%runner%" (
   exit /b 2
 )
 if /i "%~1"=="fast" (
+  if not defined VICTORY_WAVE_RETIRE set "VICTORY_WAVE_RETIRE=1"
   if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
   if not defined VICTORY_ALIAS_COALESCE set "VICTORY_ALIAS_COALESCE=1"
   if not defined VICTORY_THIN set "VICTORY_THIN=1"

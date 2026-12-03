@@ -1052,6 +1052,16 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_measured(root, pso, d, None)
+    }
+
+    pub fn dispatch_measured(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        elapsed: Option<&mut std::time::Duration>,
+    ) -> Result<Vec<Vec<u32>>, String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1464,7 +1474,22 @@ impl Host {
                 }
             }
             let [x, y, z] = d.groups;
+            let timing = if elapsed.is_some() {
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, ..Default::default()
+                }, &mut heap).map_err(err)?;
+                let heap = heap.ok_or("missing timestamp heap")?;
+                let readback = make(D3D12_HEAP_TYPE_READBACK, &buffer(16, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                Some((heap, readback, frequency))
+            } else { None };
             list.Dispatch(x, y, z);
+            if let Some((heap, readback, _)) = &timing {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1495,6 +1520,13 @@ impl Host {
                 std::thread::yield_now();
             }
             let mut out = Vec::new();
+            if let (Some((_, readback, frequency)), Some(elapsed)) = (timing, elapsed) {
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).map_err(err)?;
+                let [start, end] = *mapped.cast::<[u64; 2]>();
+                readback.Unmap(0, None);
+                *elapsed = std::time::Duration::from_secs_f64(end.wrapping_sub(start) as f64 / frequency as f64);
+            }
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut p)).map_err(err)?;

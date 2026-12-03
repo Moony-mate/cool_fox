@@ -14,6 +14,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+mod lockstep_tests;
+
 /// Runs a compute shader on the hardware device and returns `uav_dwords` dwords
 /// from UAV 0 when the device supports the requested wave size.
 fn on_the_card_uav(

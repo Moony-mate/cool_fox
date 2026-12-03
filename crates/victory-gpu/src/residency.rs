@@ -11,12 +11,31 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static CRITICAL_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// The card's share of the PC's memory (DXGI's non-local budget, which Windows
+/// caps at half the RAM) is nearly used up: [`shared_levels_for`]'s levels.
 static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
 static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_BYTES: AtomicU64 = AtomicU64::new(0);
 static FREE_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
+thread_local! {
+    /// Override for [`host_pressure_tiers`] within unit tests.
+    static HOST_PRESSURE_TIERS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether early `WorkingSetSize` / `PrivateUsage` and 16 GB WDDM shared-VRAM
+/// pressure tiers are active (`VICTORY_HOST_PRESSURE_TIERS=1`; off unless asked for).
+pub(crate) fn host_pressure_tiers() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HOST_PRESSURE_TIERS_IN_TEST.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_PRESSURE_TIERS").is_some_and(|v| v == "1"))
+}
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -127,20 +146,24 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-#[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    next_pressure_for(was, false, physical, commit, 0, 0)
+    if was {
+        physical < 5 * GIB || commit < 6 * GIB
+    } else {
+        physical <= 3 * GIB || commit <= 4 * GIB
+    }
 }
 
 fn next_pressure_for(
     was: bool,
     limited: bool,
+    tiers: bool,
     physical: u64,
     commit: u64,
     working_set: u64,
     private_bytes: u64,
 ) -> bool {
-    if limited {
+    if tiers && limited {
         if was {
             physical < 5500 * MIB
                 || commit < 5500 * MIB
@@ -152,21 +175,23 @@ fn next_pressure_for(
                 || working_set > 9500 * MIB
                 || private_bytes > 10_500 * MIB
         }
-    } else if was {
-        physical < 5 * GIB || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        next_pressure(was, physical, commit)
     }
 }
 
 fn next_critical_for(
     was: bool,
     limited: bool,
+    tiers: bool,
     physical: u64,
     commit: u64,
     working_set: u64,
     private_bytes: u64,
 ) -> bool {
+    if !tiers {
+        return false;
+    }
     if limited {
         if was {
             physical < 3600 * MIB
@@ -186,47 +211,11 @@ fn next_critical_for(
     }
 }
 
-fn next_shared_pressure(
-    was_pressured: bool,
-    was_critical: bool,
-    limited: bool,
-    shared_budget: u64,
-    shared_used: u64,
-) -> (bool, bool) {
-    if shared_budget == 0 {
-        return (false, false);
-    }
-    let pct = (u128::from(shared_used) * 100 / u128::from(shared_budget)) as u64;
-    let (crit_hi, crit_lo, press_hi, press_lo) = if limited {
-        // On 16 GB hosts, WDDM shared budget is ~8 GiB while non-shared base
-        // commit reaches ~9 GiB, so 80-88% shared would hit 15+ GiB commit.
-        (40, 34, 32, 26)
-    } else {
-        (88, 82, 80, 72)
-    };
-    let critical = if was_critical { pct >= crit_lo } else { pct >= crit_hi };
-    let pressured = critical || if was_pressured { pct >= press_lo } else { pct >= press_hi };
-    (pressured, critical)
-}
-
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    let tiers = host_pressure_tiers();
     let limited = limited_host_ram();
-    if let Some([_, _, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
-        let was_sp = SHARED_PRESSURED.load(Ordering::Relaxed);
-        let was_sc = SHARED_CRITICAL.load(Ordering::Relaxed);
-        let (sp, sc) = next_shared_pressure(was_sp, was_sc, limited, shared_budget, shared_used);
-        SHARED_PRESSURED.store(sp, Ordering::Relaxed);
-        SHARED_CRITICAL.store(sc, Ordering::Relaxed);
-        if sc && !was_sc {
-            tracing::warn!(
-                shared_mb = shared_used >> 20,
-                shared_budget_mb = shared_budget >> 20,
-                limited_ram = limited,
-                "WDDM shared GPU memory critical: trimming pools and flushing retired buffers"
-            );
-        }
-    }
+    refresh_shared(limited, tiers);
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     let (working_set, private_bytes) = process_memory_bytes().unwrap_or((0, 0));
@@ -240,9 +229,9 @@ pub(crate) fn refresh() {
         PRIVATE_BYTES.store(private_bytes, Ordering::Relaxed);
     }
     let was = PRESSURED.load(Ordering::Relaxed);
-    let pressure = next_pressure_for(was, limited, physical, commit, working_set, private_bytes);
+    let pressure = next_pressure_for(was, limited, tiers, physical, commit, working_set, private_bytes);
     let was_critical = CRITICAL_PRESSURE.load(Ordering::Relaxed);
-    let critical = next_critical_for(was_critical, limited, physical, commit, working_set, private_bytes);
+    let critical = next_critical_for(was_critical, limited, tiers, physical, commit, working_set, private_bytes);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -358,20 +347,80 @@ pub(crate) fn headroom() -> Option<u64> {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
-        || SHARED_PRESSURED.load(Ordering::Relaxed)
-        || SHARED_CRITICAL.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
 pub(crate) fn critical_pressure() -> bool {
-    CRITICAL_PRESSURE.load(Ordering::Relaxed) || SHARED_CRITICAL.load(Ordering::Relaxed)
+    host_pressure_tiers() && (CRITICAL_PRESSURE.load(Ordering::Relaxed) || SHARED_CRITICAL.load(Ordering::Relaxed))
+}
+
+/// Whether the shared memory's use asks for pressure, and for the critical
+/// level, from its use and budget (`was`: pressure was on). On at 85 % of the
+/// budget, off again under 75 %; critical from 95 %.
+///
+/// When `VICTORY_HOST_PRESSURE_TIERS=1` on `limited_host_ram()` (`<= 32 GiB`),
+/// shared thresholds tighten to 32 % / 26 % / 40 %.
+fn shared_levels_for(was: bool, usage: u64, budget: u64, limited: bool, tiers: bool) -> (bool, bool) {
+    if budget == 0 {
+        return (false, false);
+    }
+    let percent = u128::from(usage) * 100 / u128::from(budget);
+    let (press_hi, press_lo, crit_hi) = if tiers && limited {
+        (32, 26, 40)
+    } else {
+        (85, 75, 95)
+    };
+    let critical = percent >= crit_hi;
+    let pressure = critical || if was { percent >= press_lo } else { percent >= press_hi };
+    (pressure, critical)
+}
+
+#[cfg(test)]
+fn shared_levels(was: bool, usage: u64, budget: u64) -> (bool, bool) {
+    shared_levels_for(was, usage, budget, false, false)
+}
+
+/// Samples the shared memory's use (once a second, by [`refresh`]).
+/// `VICTORY_SHARED_PRESSURE=0`: not looked at, as before.
+fn refresh_shared(limited: bool, tiers: bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_PRESSURE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let Some([_, [budget, usage, ..]]) = crate::host::host().and_then(|h| h.video_memory_groups()) else {
+        return;
+    };
+    let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+    let (pressure, critical) = shared_levels_for(was, usage, budget, limited, tiers);
+    SHARED_CRITICAL.store(critical, Ordering::Relaxed);
+    if pressure != was {
+        SHARED_PRESSURED.store(pressure, Ordering::Relaxed);
+        if pressure {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                shared_used_mib = usage >> 20,
+                shared_budget_mib = budget >> 20,
+                limited_ram = limited,
+                host_pressure_tiers = tiers,
+                buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                "the card's share of the PC's memory is nearly used: limiting texture prefetch and idle upload storage (VICTORY_SHARED_PRESSURE=0: off)"
+            );
+        } else {
+            tracing::info!(shared_used_mib = usage >> 20, shared_budget_mib = budget >> 20, "shared memory pressure cleared");
+        }
+    }
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB), an allocation
-/// just failed with `E_OUTOFMEMORY`, or process/host RAM entered critical pressure.
+/// just failed with `E_OUTOFMEMORY`, shared GPU memory is critical, or opt-in
+/// `VICTORY_HOST_PRESSURE_TIERS=1` entered critical pressure.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB || critical_pressure()
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || SHARED_CRITICAL.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
+        || critical_pressure()
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -389,6 +438,17 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_memory_pressure_has_a_gap_and_a_critical_level() {
+        let budget = 12 * GIB;
+        assert_eq!(shared_levels(false, budget / 100 * 80, budget), (false, false));
+        assert_eq!(shared_levels(false, budget / 100 * 86, budget), (true, false));
+        assert_eq!(shared_levels(true, budget / 100 * 80, budget), (true, false));
+        assert_eq!(shared_levels(true, budget / 100 * 70, budget), (false, false));
+        assert_eq!(shared_levels(false, budget / 100 * 96, budget), (true, true));
+        assert_eq!(shared_levels(false, 5, 0), (false, false));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
@@ -415,24 +475,47 @@ mod tests {
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
     }
 
+    struct HostPressureTiersGuard;
+    impl Drop for HostPressureTiersGuard {
+        fn drop(&mut self) {
+            HOST_PRESSURE_TIERS_IN_TEST.set(None);
+        }
+    }
+
+    #[test]
+    fn host_pressure_tiers_are_opt_in_and_leave_defaults_unchanged() {
+        assert!(!host_pressure_tiers(), "host pressure tiers must default to off");
+        assert!(!critical_pressure(), "critical_pressure must be false when opt-in is off");
+        assert!(!next_pressure_for(false, true, false, 6 * GIB, 12 * GIB, 12 * GIB, 14 * GIB));
+        assert!(!next_critical_for(false, true, false, 1 * GIB, 1 * GIB, 12 * GIB, 14 * GIB));
+        let budget = 100;
+        assert_eq!(shared_levels_for(false, 50, budget, true, false), (false, false));
+        assert_eq!(shared_levels_for(false, 84, budget, true, false), (false, false));
+        assert_eq!(shared_levels_for(false, 85, budget, true, false), (true, false));
+        assert_eq!(shared_levels_for(false, 95, budget, true, false), (true, true));
+    }
+
     #[test]
     fn limited_ram_triggers_early_pressure_and_critical_tiers() {
-        assert!(next_pressure_for(false, true, 4499 * MIB, 12 * GIB, 7000 * MIB, 0));
-        assert!(next_pressure_for(false, true, 6 * GIB, 12 * GIB, 9501 * MIB, 0));
-        assert!(next_pressure_for(false, true, 6 * GIB, 12 * GIB, 2500 * MIB, 10_501 * MIB));
-        assert!(!next_pressure_for(false, true, 4600 * MIB, 12 * GIB, 9000 * MIB, 10_000 * MIB));
-        assert!(next_pressure_for(true, true, 5400 * MIB, 12 * GIB, 8000 * MIB, 0));
-        assert!(next_pressure_for(true, true, 6000 * MIB, 12 * GIB, 8600 * MIB, 0));
-        assert!(next_pressure_for(true, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 9501 * MIB));
-        assert!(!next_pressure_for(true, true, 5500 * MIB, 5500 * MIB, 8500 * MIB, 9500 * MIB));
+        let _guard = HostPressureTiersGuard;
+        HOST_PRESSURE_TIERS_IN_TEST.set(Some(true));
 
-        assert!(next_critical_for(false, true, 2799 * MIB, 12 * GIB, 8000 * MIB, 0));
-        assert!(next_critical_for(false, true, 6000 * MIB, 12 * GIB, 11_001 * MIB, 0));
-        assert!(next_critical_for(false, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 11_501 * MIB));
-        assert!(!next_critical_for(false, true, 3000 * MIB, 12 * GIB, 10_500 * MIB, 11_000 * MIB));
-        assert!(next_critical_for(true, true, 3500 * MIB, 12 * GIB, 9000 * MIB, 0));
-        assert!(next_critical_for(true, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 10_501 * MIB));
-        assert!(!next_critical_for(true, true, 3600 * MIB, 3072 * MIB, 10_000 * MIB, 10_500 * MIB));
+        assert!(next_pressure_for(false, true, true, 4499 * MIB, 12 * GIB, 7000 * MIB, 0));
+        assert!(next_pressure_for(false, true, true, 6 * GIB, 12 * GIB, 9501 * MIB, 0));
+        assert!(next_pressure_for(false, true, true, 6 * GIB, 12 * GIB, 2500 * MIB, 10_501 * MIB));
+        assert!(!next_pressure_for(false, true, true, 4600 * MIB, 12 * GIB, 9000 * MIB, 10_000 * MIB));
+        assert!(next_pressure_for(true, true, true, 5400 * MIB, 12 * GIB, 8000 * MIB, 0));
+        assert!(next_pressure_for(true, true, true, 6000 * MIB, 12 * GIB, 8600 * MIB, 0));
+        assert!(next_pressure_for(true, true, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 9501 * MIB));
+        assert!(!next_pressure_for(true, true, true, 5500 * MIB, 5500 * MIB, 8500 * MIB, 9500 * MIB));
+
+        assert!(next_critical_for(false, true, true, 2799 * MIB, 12 * GIB, 8000 * MIB, 0));
+        assert!(next_critical_for(false, true, true, 6000 * MIB, 12 * GIB, 11_001 * MIB, 0));
+        assert!(next_critical_for(false, true, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 11_501 * MIB));
+        assert!(!next_critical_for(false, true, true, 3000 * MIB, 12 * GIB, 10_500 * MIB, 11_000 * MIB));
+        assert!(next_critical_for(true, true, true, 3500 * MIB, 12 * GIB, 9000 * MIB, 0));
+        assert!(next_critical_for(true, true, true, 6000 * MIB, 12 * GIB, 2500 * MIB, 10_501 * MIB));
+        assert!(!next_critical_for(true, true, true, 3600 * MIB, 3072 * MIB, 10_000 * MIB, 10_500 * MIB));
     }
 
     #[test]
@@ -449,22 +532,18 @@ mod tests {
 
     #[test]
     fn shared_gpu_memory_pressure_uses_tier_thresholds_with_hysteresis() {
-        assert_eq!(next_shared_pressure(false, false, false, 0, 100), (false, false));
-        assert_eq!(next_shared_pressure(false, false, false, 100, 79), (false, false));
-        assert_eq!(next_shared_pressure(false, false, false, 100, 80), (true, false));
-        assert_eq!(next_shared_pressure(true, false, false, 100, 72), (true, false));
-        assert_eq!(next_shared_pressure(true, false, false, 100, 71), (false, false));
-        assert_eq!(next_shared_pressure(false, false, false, 100, 88), (true, true));
-        assert_eq!(next_shared_pressure(true, true, false, 100, 82), (true, true));
-        assert_eq!(next_shared_pressure(true, true, false, 100, 81), (true, false));
+        let budget = 100;
+        assert_eq!(shared_levels_for(false, 84, budget, false, true), (false, false));
+        assert_eq!(shared_levels_for(false, 85, budget, false, true), (true, false));
+        assert_eq!(shared_levels_for(true, 75, budget, false, true), (true, false));
+        assert_eq!(shared_levels_for(true, 74, budget, false, true), (false, false));
+        assert_eq!(shared_levels_for(false, 95, budget, false, true), (true, true));
 
-        // 16 GB limited-RAM hosts trigger shared pressure earlier (32% / 40%).
-        assert_eq!(next_shared_pressure(false, false, true, 100, 31), (false, false));
-        assert_eq!(next_shared_pressure(false, false, true, 100, 32), (true, false));
-        assert_eq!(next_shared_pressure(true, false, true, 100, 26), (true, false));
-        assert_eq!(next_shared_pressure(true, false, true, 100, 25), (false, false));
-        assert_eq!(next_shared_pressure(false, false, true, 100, 40), (true, true));
-        assert_eq!(next_shared_pressure(true, true, true, 100, 34), (true, true));
-        assert_eq!(next_shared_pressure(true, true, true, 100, 33), (true, false));
+        // 16 GB limited-RAM hosts trigger shared pressure earlier (32% / 26% / 40%) when enabled.
+        assert_eq!(shared_levels_for(false, 31, budget, true, true), (false, false));
+        assert_eq!(shared_levels_for(false, 32, budget, true, true), (true, false));
+        assert_eq!(shared_levels_for(true, 26, budget, true, true), (true, false));
+        assert_eq!(shared_levels_for(true, 25, budget, true, true), (false, false));
+        assert_eq!(shared_levels_for(false, 40, budget, true, true), (true, true));
     }
 }

@@ -1799,6 +1799,17 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // What views of physical pages show whole is there, by the runtime's own
+    // record: no question to the host. Under Wine each question takes its one
+    // memory lock, and a texture across n views is n questions: 7,000 a
+    // second in the prologue, each waiting 7 to 40 us for the lock (run vm2).
+    // `VICTORY_COMMITTED_BY_VIEWS=0`: the host is asked, as before.
+    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_COMMITTED_BY_VIEWS").is_none_or(|v| v != "0"))
+        && crate::inplace::shown_committed(at as usize, len)
+    {
+        return true;
+    }
     if by_query() {
         return committed_by_query(at, len);
     }
